@@ -1,6 +1,6 @@
 github.com/BurntSushi/toml v1.6.0 h1:dRaEfpa2VI55EwlIW72hMRHdWouJeRF7TPYhI+AUQjk=
 github.com/BurntSushi/toml v1.6.0/go.mod h1:ukJfTF/6rtPPRCnwkur4qwRxa8vTRFBF0uk2lLoLwho=
-github.com/dowhaus/appconf v0.0.0-20261204040848-ed90b7f36dab h1:Cscu6Xd+BcO9Izfwmd3HL4mlhJWmSN/4ApV3Pu7bdz0=
-github.com/dowhaus/appconf v0.0.0-20261204040848-ed90b7f36dab/go.mod h1:Q9SuWbrQCbeOJbr+sG2Qs4yuAh/k8ji0NcwjYBsh7QQ=
+github.com/dowhaus/appconf v0.1.0 h1:mIWmKxUm14l3MY2pDhwD3T3FwOXtGj8mnLFY/nMAm2w=
+github.com/dowhaus/appconf v0.1.0/go.mod h1:Q9SuWbrQCbeOJbr+sG2Qs4yuAh/k8ji0NcwjYBsh7QQ=
 go.yaml.in/yaml/v4 v4.0.0 h1:/LG1pNO84Z4l603j/xMn69CcS5OYhMQ/f7l2LoQUGuw=
 go.yaml.in/yaml/v4 v4.0.0/go.mod h1:aZqd9kCMsGL7AuUv/m/PvWLdg5sjJsZ4oHDEnfPPfY0=
