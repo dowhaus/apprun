@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0](https://github.com/dowhaus/apprun/compare/v0.1.1...v0.2.0) (2026-12-05)
+
+
+### ⚠ BREAKING CHANGES
+
+* streamline CLI ergonomics, strict flag rules, and summary/alert emails ([#5](https://github.com/dowhaus/apprun/issues/5))
+
+### Features
+
+* streamline CLI ergonomics, strict flag rules, and summary/alert emails ([#5](https://github.com/dowhaus/apprun/issues/5)) ([604e097](https://github.com/dowhaus/apprun/commit/604e09708079cb8238ab67e025dabb9e92b2d44f))
+
 ## [0.1.1](https://github.com/dowhaus/apprun/compare/v0.1.0...v0.1.1) (2026-12-04)
 
 
