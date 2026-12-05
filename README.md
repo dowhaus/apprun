@@ -4,12 +4,13 @@ Pluggable application runner for Go CLIs, scripts, and servers, paired with [app
 
 ## Features
 
-- **Value-returning flag registration:** Command builders register flags via `c.RegisterString(...)`, `c.RegisterDuration(...)`, etc., receive resolved values directly (CLI flag > config file > env var > default), and return a `func() error` closure executed after flag and argument validation succeeds.
-- **Global config & flags:** Built-in `--help`/`-h`, `--version`/`-V`, `--config`/`-c`, `--log-level`, `--log-format`, `--verbose`/`-v`, `--quiet`/`-q`, `--summary-format`, `--summary-to`, plus `help` and `version` subcommands.
+- **Value-returning & persistent flags:** Command builders register local (`c.RegisterString(..., opts...)`) or inherited (`c.RegisterPersistentString(..., opts...)`) flags with optional validation/dependency rules (`Required()`, `Requires(...)`, `RequiresWhen(...)`, `ConflictsWith(...)`, `OneOf(...)`), receive resolved values directly (CLI flag > config file > env var > default), and return a `func() error` closure executed after strict `command [subcommands] [--flags]` validation succeeds. Plural flags (`RegisterStrings`, `RegisterInts`, `RegisterDurations`) accept space-separated tokens (`--tags a b c`) as well as commas or repeats, while singular flags reject multiple values.
+- **Global config & flags:** Built-in `--version`/`-V`, `--config`/`-c`, `--env`/`-e`, `--update`/`-u` (dry-run by default), `--log-level`, `--log-format`, `--verbose`/`-v`, `--quiet`/`-q`, `--summary-format`, `--summary-email-to`, `--always-email-summary`, `--error-email-to`, `--warn-email-to`, plus a built-in `help` subcommand at every command level (`app help`, `app sub help`) and root `version`. Use `WithNoDefaultFlags()` to opt out of opinionated default globals.
+- **Compile-time version:** `apprun.Version` defaults to `"dev"` and can be overridden in release builds via `-ldflags "-X github.com/dowhaus/apprun.Version=vX.Y.Z"`.
 - **Root context & signals:** Creates a signal-aware root `context.Context` (`SIGINT`, `SIGTERM`) accessible via `c.Context()` so cancellation propagates downstream.
 - **LIFO `Defer` & panic recovery:** `c.Defer` / `c.DeferErr` cleanups run on normal exit, error, signal interruption, or recovered panic.
-- **Thread-safe run summary:** `s := c.AddSummary("title")` tracks counters, fields, lines, and errors across goroutines and automatically flushes to pipeable `stdout` (text or JSON) or email (`NewSMTPMailer`) via a global defer—even if the process panics or is interrupted.
-- **Clean stdio separation:** Structured `slog` logs go to `stderr`; summaries and command output go to `stdout`; piped stdin helpers (`HasPipedStdin`, `ReadStdinLines`) are built in.
+- **Thread-safe run summary & email alerts:** `s := c.AddSummary("title")` tracks counters, fields, lines, warnings, and errors across goroutines, always prints to pipeable `stdout` (text or JSON), and optionally emails non-empty summaries (`--summary-email-to`, overridable via `SetShouldEmail` or `--always-email-summary`). Encountered warnings and errors can also be emailed to `--warn-email-to` and `--error-email-to`.
+- **Default `slog` & stdio separation:** Configures `slog.SetDefault` to write structured logs to `stderr`; summaries and command output go to `stdout`; piped stdin helpers (`HasPipedStdin`, `ReadStdinLines`) are built in.
 
 ## Minimal `main.go`
 
@@ -22,9 +23,8 @@ import (
 )
 
 func main() {
-	apprun.NewCLI("mytool", apprun.WithVersion("0.1.0")).
-		AddScript(cmd.RootCmd).
-		RunMain()
+	myApp := apprun.NewCLI(cmd.RootCmd, "mytool", "Example tool")
+	myApp.Run()
 }
 ```
 
@@ -32,12 +32,16 @@ And in `internal/cmd/root.go`:
 
 ```go
 func RootCmd(c *apprun.Cmd) func() error {
-	env := c.RegisterString("env", "e", "dev", "target environment")
 	sum := c.AddSummary("mytool")
 
 	return func() error {
-		ctx := c.Context()
-		c.Logger().Info("starting", "env", env, "cancelled", ctx.Err() != nil)
+		env := c.GetString("env")
+		update := c.GetBool("update")
+		if update {
+			slog.Info("applying changes", "env", env)
+		} else {
+			slog.Info("would apply changes", "env", env)
+		}
 		sum.Inc("processed")
 		return nil
 	}
