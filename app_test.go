@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -47,15 +48,9 @@ func TestLazyFlagsPrecedenceAndClosure(t *testing.T) {
 	var gotTags []string
 	var gotPorts []int
 	var gotSleeps []time.Duration
-	var gotGlobal bool
+	var gotUpdate bool
 
-	app := apprun.NewScript("myapp",
-		apprun.WithConfig(cfg),
-		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-		apprun.WithGlobalBool("update", "u", false, "global update toggle"),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
-		envFlag := c.RegisterString("env", "e", "dev", "environment")
+	app := apprun.NewScript(func(c *apprun.Cmd) func() error {
 		workers := c.RegisterInt("workers", "w", 2, "worker count")
 		big := c.RegisterInt64("big", "", 100, "int64 flag")
 		ratio := c.RegisterFloat64("ratio", "", 1.0, "float64 flag")
@@ -65,7 +60,7 @@ func TestLazyFlagsPrecedenceAndClosure(t *testing.T) {
 		sleeps := c.RegisterDurations("sleeps", "", []time.Duration{time.Second}, "sleeps")
 
 		return func() error {
-			gotEnv = envFlag
+			gotEnv = c.GetString("env")
 			gotFromGet = c.GetString("env")
 			gotWorkers = workers
 			gotBig = big
@@ -74,10 +69,14 @@ func TestLazyFlagsPrecedenceAndClosure(t *testing.T) {
 			gotTags = tags
 			gotPorts = ports
 			gotSleeps = sleeps
-			gotGlobal = c.GetBool("update")
+			gotUpdate = c.GetBool("update")
 			return nil
 		}
-	})
+	}, "myapp", "test script",
+		apprun.WithConfig(cfg),
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSignals(),
+	)
 
 	err := app.RunArgs(context.Background(), []string{
 		"-c", cfgPath,
@@ -111,74 +110,69 @@ func TestLazyFlagsPrecedenceAndClosure(t *testing.T) {
 	if !reflect.DeepEqual(gotSleeps, []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}) {
 		t.Fatalf("expected sleeps [10ms 20ms], got %v", gotSleeps)
 	}
-	if !gotGlobal {
+	if !gotUpdate {
 		t.Fatal("expected global -u / update flag to be true")
 	}
 }
 
-func TestRejectsUnknownFlagArgBoundsAndGlobalCollision(t *testing.T) {
+func TestRejectsUnknownFlagUnexpectedCommandAndGlobalCollision(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	ranClosure := false
 
-	app := apprun.NewCLI("mycli",
-		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	app := apprun.NewCLI(func(c *apprun.Cmd) func() error {
 		_ = c.RegisterString("name", "n", "world", "name")
-		c.NoArgs()
 		return func() error {
 			ranClosure = true
 			return nil
 		}
-	})
+	}, "mycli", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSignals(),
+	)
 
-	err := app.RunArgs(context.Background(), []string{"--bogus"})
-	if err == nil || !strings.Contains(err.Error(), "unknown flag: --bogus") {
-		t.Fatalf("expected unknown flag error, got %v", err)
+	for _, helpFlag := range []string{"--help", "-h", "--bogus"} {
+		err := app.RunArgs(context.Background(), []string{helpFlag})
+		if err == nil || !strings.Contains(err.Error(), "unknown flag: "+helpFlag) {
+			t.Fatalf("expected unknown flag error for %s, got %v", helpFlag, err)
+		}
 	}
 	if ranClosure {
 		t.Fatal("closure must not run when unknown flag is present")
 	}
 
-	err = app.RunArgs(context.Background(), []string{"unexpected-positional"})
-	if err == nil || !strings.Contains(err.Error(), "expected at most 0 argument") {
-		t.Fatalf("expected NoArgs error, got %v", err)
+	err := app.RunArgs(context.Background(), []string{"unexpected-positional"})
+	if err == nil || !strings.Contains(err.Error(), "unknown command") {
+		t.Fatalf("expected unknown command error, got %v", err)
 	}
 
 	// Global flag collision check.
-	app2 := apprun.NewCLI("mycli",
-		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	app2 := apprun.NewCLI(func(c *apprun.Cmd) func() error {
 		_ = c.RegisterBool("verbose", "v", false, "duplicate global")
 		return func() error { return nil }
-	})
+	}, "mycli", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSignals(),
+	)
 	if err := app2.RunArgs(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "global flag") {
 		t.Fatalf("expected global flag conflict error, got %v", err)
 	}
 }
 
-func TestSubcommandsHelpVersionAndArgs(t *testing.T) {
+func TestSubcommandsHelpVersionAndStrictOrder(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	var ranSub string
 
 	buildApp := func() *apprun.App {
 		stdout.Reset()
 		stderr.Reset()
-		return apprun.NewCLI("gofig",
-			apprun.WithVersion("1.2.3"),
-			apprun.WithDescription("declarative host config"),
-			apprun.WithEnvPrefix("GOFIG"),
-			apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-			apprun.WithSignals(),
-		).AddScript(func(c *apprun.Cmd) func() error {
-			_ = c.RegisterBool("dry-run", "n", false, "dry run")
-			c.RegisterCommand("plan", "show planned drift", func(sub *apprun.Cmd) func() error {
+		return apprun.NewCLI(func(c *apprun.Cmd) func() error {
+			_ = c.RegisterPersistentBool("check", "C", false, "persistent check")
+			c.AddSubCommand("plan", "show planned drift", func(sub *apprun.Cmd) func() error {
 				detail := sub.RegisterBool("detail", "d", false, "include diff")
-				sub.MaxArgs(1)
+				target := sub.RegisterString("target", "T", "", "target host")
 				return func() error {
 					if detail {
-						ranSub = "plan:detail:" + sub.Arg(0)
+						ranSub = "plan:detail:" + target
 					} else {
 						ranSub = "plan"
 					}
@@ -186,6 +180,16 @@ func TestSubcommandsHelpVersionAndArgs(t *testing.T) {
 				}
 			})
 			return nil
+		}, "gofig", "declarative host config",
+			apprun.WithVersion("1.2.3"),
+			apprun.WithEnvPrefix("GOFIG"),
+			apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+			apprun.WithSignals(),
+		).AddSubCommand("status", "show status", func(sub *apprun.Cmd) func() error {
+			return func() error {
+				ranSub = "status"
+				return nil
+			}
 		})
 	}
 
@@ -203,23 +207,39 @@ func TestSubcommandsHelpVersionAndArgs(t *testing.T) {
 		t.Fatalf("unexpected version subcommand output: %q", stdout.String())
 	}
 
-	if err := buildApp().RunArgs(context.Background(), []string{"help", "plan"}); err != nil {
+	// Trailing help on subcommand works; root "help plan" is rejected.
+	if err := buildApp().RunArgs(context.Background(), []string{"plan", "help"}); err != nil {
 		t.Fatal(err)
 	}
 	helpOut := stdout.String()
-	if !strings.Contains(helpOut, "--detail") || !strings.Contains(helpOut, "--dry-run") || !strings.Contains(helpOut, "--log-level") {
+	if !strings.Contains(helpOut, "--detail") || !strings.Contains(helpOut, "--check") || !strings.Contains(helpOut, "--update") || !strings.Contains(helpOut, "--env") {
 		t.Fatalf("help output missing expected flags:\n%s", helpOut)
 	}
+	if err := buildApp().RunArgs(context.Background(), []string{"help", "plan"}); err == nil || !strings.Contains(err.Error(), "gofig plan help") {
+		t.Fatalf("expected hint rejecting 'help plan', got %v", err)
+	}
 
-	if err := buildApp().RunArgs(context.Background(), []string{"plan", "--detail", "host-1"}); err != nil {
+	if err := buildApp().RunArgs(context.Background(), []string{"plan", "--detail", "-T", "host-1"}); err != nil {
 		t.Fatal(err)
 	}
 	if ranSub != "plan:detail:host-1" {
 		t.Fatalf("expected plan:detail:host-1, got %q", ranSub)
 	}
 
-	if err := buildApp().RunArgs(context.Background(), []string{"nonexistent"}); err == nil {
-		t.Fatal("expected error for unknown subcommand")
+	if err := buildApp().RunArgs(context.Background(), []string{"status", "--check"}); err != nil {
+		t.Fatal(err)
+	}
+	if ranSub != "status" {
+		t.Fatalf("expected status, got %q", ranSub)
+	}
+
+	if err := buildApp().RunArgs(context.Background(), []string{"nonexistent"}); err == nil || !strings.Contains(err.Error(), "unknown command") {
+		t.Fatalf("expected unknown subcommand error, got %v", err)
+	}
+
+	// Strict command [subcommands] [--flags]: subcommand after bool flag must fail.
+	if err := buildApp().RunArgs(context.Background(), []string{"--update", "plan"}); err == nil || !strings.Contains(err.Error(), "does not take a value") {
+		t.Fatalf("expected bool value rejection for misplaced subcommand, got %v", err)
 	}
 }
 
@@ -227,10 +247,7 @@ func TestDeferOrderPanicRecoveryAndSummaryFlush(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	var order []string
 
-	app := apprun.NewScript("worker",
-		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	app := apprun.NewScript(func(c *apprun.Cmd) func() error {
 		sum := c.AddSummary("sync job")
 		c.Defer(func() { order = append(order, "first") })
 		c.DeferErr(func() error {
@@ -238,22 +255,23 @@ func TestDeferOrderPanicRecoveryAndSummaryFlush(t *testing.T) {
 			return nil
 		})
 		return func() error {
-			c.Logger().Debug("debug log")
-			c.Logger().Info("working")
+			slog.Debug("debug log")
+			slog.Info("working")
 			var wg sync.WaitGroup
-			for i := 0; i < 4; i++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+			for range 4 {
+				wg.Go(func() {
 					sum.Inc("items")
-				}()
+				})
 			}
 			wg.Wait()
 			sum.AddLinef("processed %d items", 4)
 			sum.AddError(errors.New("partial warn"))
 			panic("boom")
 		}
-	})
+	}, "worker", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSignals(),
+	)
 
 	err := app.RunArgs(context.Background(), []string{"--summary-format", "json", "--log-format", "json", "-v"})
 	if err == nil || apprun.ExitCode(err) != 2 {
@@ -275,16 +293,18 @@ func TestDeferOrderPanicRecoveryAndSummaryFlush(t *testing.T) {
 	}
 }
 
-type mockMailer struct {
+type sentEmail struct {
 	subject string
 	body    string
 	to      string
 }
 
+type mockMailer struct {
+	emails []sentEmail
+}
+
 func (m *mockMailer) SendSummary(subject, body, toOverride string) error {
-	m.subject = subject
-	m.body = body
-	m.to = toOverride
+	m.emails = append(m.emails, sentEmail{subject: subject, body: body, to: toOverride})
 	return nil
 }
 
@@ -292,11 +312,7 @@ func TestPipedStdinAndSummaryMailer(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	mailer := &mockMailer{}
 
-	app := apprun.NewScript("piper",
-		apprun.WithIO(strings.NewReader("alpha\nbeta\n"), &stdout, &stderr),
-		apprun.WithSummaryMailer(mailer),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	app := apprun.NewScript(func(c *apprun.Cmd) func() error {
 		sum := c.AddSummary("pipe run")
 		return func() error {
 			if !c.HasPipedStdin() {
@@ -309,17 +325,21 @@ func TestPipedStdinAndSummaryMailer(t *testing.T) {
 			sum.AddCounter("lines", int64(len(lines)))
 			return nil
 		}
-	})
+	}, "piper", "",
+		apprun.WithIO(strings.NewReader("alpha\nbeta\n"), &stdout, &stderr),
+		apprun.WithSummaryMailer(mailer),
+		apprun.WithSignals(),
+	)
 
-	err := app.RunArgs(context.Background(), []string{"--summary-to", "both", "--summary-email", "ops@example.com"})
+	err := app.RunArgs(context.Background(), []string{"--summary-email-to", "ops@example.com", "oncall@example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(stdout.String(), "lines: 2") {
 		t.Fatalf("expected summary on stdout, got %q", stdout.String())
 	}
-	if mailer.to != "ops@example.com" || !strings.Contains(mailer.body, "lines: 2") {
-		t.Fatalf("unexpected mailer payload: %+v", mailer)
+	if len(mailer.emails) != 1 || mailer.emails[0].to != "ops@example.com, oncall@example.com" || !strings.Contains(mailer.emails[0].body, "lines: 2") {
+		t.Fatalf("unexpected mailer payload: %+v", mailer.emails)
 	}
 }
 
@@ -396,11 +416,7 @@ func TestServerShutdownOnContextCancel(t *testing.T) {
 	started := make(chan struct{})
 	cleaned := false
 
-	app := apprun.NewServer("srv",
-		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-		apprun.WithShutdownTimeout(2*time.Second),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	app := apprun.NewServer(func(c *apprun.Cmd) func() error {
 		sum := c.AddSummary("server")
 		c.Defer(func() { cleaned = true })
 		return func() error {
@@ -409,7 +425,11 @@ func TestServerShutdownOnContextCancel(t *testing.T) {
 			sum.SetField("shutdown", "graceful")
 			return nil
 		}
-	})
+	}, "srv", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithShutdownTimeout(2*time.Second),
+		apprun.WithSignals(),
+	)
 
 	done := make(chan error, 1)
 	go func() {
@@ -430,112 +450,104 @@ func TestServerShutdownOnContextCancel(t *testing.T) {
 	}
 }
 
-func TestGlobalOptionsArgBoundsDoubleDashAndExitCode(t *testing.T) {
+func TestGlobalOptionsMultiValueAndExitCode(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	var gotRegion string
 	var gotRetries int
 	var gotWait time.Duration
+	var gotZones []string
 	var gotBytes string
-	var gotArgs []string
 
-	app := apprun.NewCLI("tools",
-		apprun.WithGlobalString("region", "", "us-east", "global region"),
-		apprun.WithGlobalInt("retries", "", 3, "global retries"),
-		apprun.WithGlobalDuration("wait", "", time.Second, "global wait"),
-		apprun.WithIO(strings.NewReader("raw-bytes"), &stdout, &stderr),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	app := apprun.NewCLI(func(c *apprun.Cmd) func() error {
 		c.AddSummary("tools")
-		c.RegisterCommand("work", "do work", func(sub *apprun.Cmd) func() error {
-			sub.MinArgs(1)
+		c.AddSubCommand("work", "do work", func(sub *apprun.Cmd) func() error {
 			return func() error {
 				gotRegion = sub.GetString("region")
 				gotRetries = sub.GetInt("retries")
 				gotWait = sub.GetDuration("wait")
+				gotZones = sub.GetStrings("zones")
 				b, err := sub.ReadStdinBytes()
 				if err != nil {
 					return err
 				}
 				gotBytes = string(b)
-				gotArgs = sub.Args()
-				sub.Summary().SetCounter("args", int64(len(gotArgs)))
+				sub.Summary().SetCounter("zones", int64(len(gotZones)))
 				return nil
 			}
 		})
 		return nil
-	})
+	}, "tools", "",
+		apprun.WithGlobalString("region", "", "us-east", "global region"),
+		apprun.WithGlobalInt("retries", "", 3, "global retries"),
+		apprun.WithGlobalDuration("wait", "", time.Second, "global wait"),
+		apprun.WithGlobalStrings("zones", "", nil, "global zones"),
+		apprun.WithIO(strings.NewReader("raw-bytes"), &stdout, &stderr),
+		apprun.WithSignals(),
+	)
 
 	err := app.RunArgs(context.Background(), []string{
+		"work",
 		"--region", "eu-west",
 		"--retries=5",
 		"--wait", "2s",
-		"work",
-		"--",
-		"--not-a-flag",
+		"--zones", "us-east-1", "us-west-2",
 	})
 	if err != nil {
 		t.Fatalf("RunArgs failed: %v", err)
 	}
-	if gotRegion != "eu-west" || gotRetries != 5 || gotWait != 2*time.Second || gotBytes != "raw-bytes" {
-		t.Fatalf("unexpected values: region=%q retries=%d wait=%v bytes=%q", gotRegion, gotRetries, gotWait, gotBytes)
-	}
-	if !reflect.DeepEqual(gotArgs, []string{"--not-a-flag"}) {
-		t.Fatalf("expected [--not-a-flag], got %v", gotArgs)
+	if gotRegion != "eu-west" || gotRetries != 5 || gotWait != 2*time.Second || gotBytes != "raw-bytes" || !reflect.DeepEqual(gotZones, []string{"us-east-1", "us-west-2"}) {
+		t.Fatalf("unexpected values: region=%q retries=%d wait=%v zones=%v bytes=%q", gotRegion, gotRetries, gotWait, gotZones, gotBytes)
 	}
 
-	// Verify MinArgs & ExactArgs failure.
-	if err := app.RunArgs(context.Background(), []string{"work"}); err == nil {
-		t.Fatal("expected MinArgs error")
+	// Bare "--" is rejected as an unknown flag since positional args do not exist.
+	if err := app.RunArgs(context.Background(), []string{"work", "--"}); err == nil {
+		t.Fatal("expected bare -- to fail as unknown flag")
 	}
 
-	exactApp := apprun.NewScript("exact",
+	exitApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		return func() error { return apprun.NewExitError(7, errors.New("custom exit")) }
+	}, "exact", "",
 		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
 		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
-		c.ExactArgs(2)
-		return func() error { return apprun.NewExitError(7, errors.New("custom exit")) }
-	})
-	if err := exactApp.RunArgs(context.Background(), []string{"only-one"}); err == nil {
-		t.Fatal("expected ExactArgs error")
-	}
-	err = exactApp.RunArgs(context.Background(), []string{"one", "two"})
+	)
+	err = exitApp.RunArgs(context.Background(), nil)
 	if apprun.ExitCode(err) != 7 {
 		t.Fatalf("expected exit code 7, got %d (%v)", apprun.ExitCode(err), err)
 	}
 }
 
-func TestRunMainWithArgsExitAndOSArgs(t *testing.T) {
+func TestRunWithArgsExitAndOSArgs(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	exitCode := -1
 
-	app := apprun.NewScript("demo",
+	app := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		return func() error { return nil }
+	}, "demo", "",
 		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
 		apprun.WithArgs("--version"),
 		apprun.WithVersion("2.0.0"),
 		apprun.WithExit(func(code int) { exitCode = code }),
 		apprun.WithSignals(),
-	).AddCommand(func(c *apprun.Cmd) func() error {
-		return func() error { return nil }
-	})
-	app.RunMain()
+	)
+	app.Run()
 	if exitCode != -1 || strings.TrimSpace(stdout.String()) != "demo 2.0.0" {
-		t.Fatalf("unexpected RunMain success: exit=%d out=%q", exitCode, stdout.String())
+		t.Fatalf("unexpected Run success: exit=%d out=%q", exitCode, stdout.String())
 	}
 
 	stdout.Reset()
 	stderr.Reset()
 	exitCode = -1
-	failApp := apprun.NewScript("demo",
+	failApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		return func() error { return apprun.NewExitError(5, nil) }
+	}, "demo", "",
 		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
 		apprun.WithArgs(),
 		apprun.WithExit(func(code int) { exitCode = code }),
 		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
-		return func() error { return apprun.NewExitError(5, nil) }
-	})
-	failApp.RunMain()
+	)
+	failApp.Run()
 	if exitCode != 5 || !strings.Contains(stderr.String(), "exit status 5") {
-		t.Fatalf("unexpected RunMain failure: exit=%d err=%q", exitCode, stderr.String())
+		t.Fatalf("unexpected Run failure: exit=%d err=%q", exitCode, stderr.String())
 	}
 
 	if apprun.ExitCode(nil) != 0 {
@@ -549,28 +561,33 @@ func TestRunMainWithArgsExitAndOSArgs(t *testing.T) {
 
 	// Test default OS signals path (no WithSignals override).
 	stdout.Reset()
-	sigApp := apprun.NewScript("sig",
-		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	sigApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
 		return func() error { return nil }
-	})
+	}, "sig", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+	)
 	if err := sigApp.RunArgs(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 
-	// Test Run() reading os.Args and empty app name fallback.
+	// Test RunErr() reading os.Args and empty app name fallback, plus compile-time Version fallback.
 	origArgs := os.Args
-	t.Cleanup(func() { os.Args = origArgs })
+	origVer := apprun.Version
+	t.Cleanup(func() {
+		os.Args = origArgs
+		apprun.Version = origVer
+	})
 
+	apprun.Version = ""
 	os.Args = []string{"/tmp/mybin", "--version"}
 	stdout.Reset()
-	osApp := apprun.NewScript("",
+	osApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		return func() error { return nil }
+	}, "", "",
 		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
 		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
-		return func() error { return nil }
-	})
-	if err := osApp.Run(); err != nil {
+	)
+	if err := osApp.RunErr(); err != nil {
 		t.Fatal(err)
 	}
 	if strings.TrimSpace(stdout.String()) != "mybin dev" {
@@ -578,16 +595,17 @@ func TestRunMainWithArgsExitAndOSArgs(t *testing.T) {
 	}
 
 	os.Args = []string{"/tmp/mybin"}
-	if err := osApp.Run(); err != nil {
+	if err := osApp.RunErr(); err != nil {
 		t.Fatal(err)
 	}
 
 	// Missing root command and nil parent context.
-	noRoot := apprun.NewScript("empty", apprun.WithSignals())
-	if err := noRoot.RunArgs(nil, nil); err == nil {
+	var nilCtx context.Context
+	noRoot := apprun.NewScript(nil, "empty", "", apprun.WithSignals())
+	if err := noRoot.RunArgs(nilCtx, nil); err == nil {
 		t.Fatal("expected error with no root command")
 	}
-	if err := osApp.RunArgs(nil, nil); err != nil {
+	if err := osApp.RunArgs(nilCtx, nil); err != nil {
 		t.Fatalf("expected nil parentCtx to succeed, got %v", err)
 	}
 }
@@ -607,13 +625,8 @@ func TestConfigDotEnvLogLevelsIOAndGetters(t *testing.T) {
 	var gotStrs []string
 	var gotInts []int
 	var gotDurs []time.Duration
-	var gotOOB string
 
-	app := apprun.NewScript("dotapp",
-		apprun.WithAutoDotEnv(true),
-		apprun.WithIO(strings.NewReader("in"), &stdout, &stderr),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	app := apprun.NewScript(func(c *apprun.Cmd) func() error {
 		_ = c.RegisterString("msg", "m", "def", "message")
 		_ = c.RegisterInt64("i64", "", 42, "int64")
 		_ = c.RegisterFloat64("f64", "", 1.5, "float64")
@@ -630,22 +643,25 @@ func TestConfigDotEnvLogLevelsIOAndGetters(t *testing.T) {
 			gotStrs = c.GetStrings("strs")
 			gotInts = c.GetInts("ints")
 			gotDurs = c.GetDurations("durs")
-			gotOOB = c.Arg(-1)
 			c.Logger().Warn("warn msg")
 			c.Logger().Error("err msg")
 			return nil
 		}
-	})
+	}, "dotapp", "",
+		apprun.WithAutoDotEnv(true),
+		apprun.WithIO(strings.NewReader("in"), &stdout, &stderr),
+		apprun.WithSignals(),
+	)
 
 	if err := app.RunArgs(context.Background(), []string{"--log-level", "warn"}); err != nil {
 		t.Fatal(err)
 	}
-	if gotMsg != "hello-dotenv" || gotI64 != 42 || gotF64 != 1.5 || gotOOB != "" ||
+	if gotMsg != "hello-dotenv" || gotI64 != 42 || gotF64 != 1.5 ||
 		!reflect.DeepEqual(gotStrs, []string{"x"}) ||
 		!reflect.DeepEqual(gotInts, []int{1}) ||
 		!reflect.DeepEqual(gotDurs, []time.Duration{time.Second}) {
-		t.Fatalf("unexpected getters: msg=%q i64=%d f64=%v strs=%v ints=%v durs=%v oob=%q",
-			gotMsg, gotI64, gotF64, gotStrs, gotInts, gotDurs, gotOOB)
+		t.Fatalf("unexpected getters: msg=%q i64=%d f64=%v strs=%v ints=%v durs=%v",
+			gotMsg, gotI64, gotF64, gotStrs, gotInts, gotDurs)
 	}
 	if !strings.Contains(stderr.String(), "warn msg") {
 		t.Fatalf("expected warn log, got %q", stderr.String())
@@ -689,17 +705,17 @@ func TestConfigDotEnvLogLevelsIOAndGetters(t *testing.T) {
 	}
 	_ = pw.Close()
 	var pipedOpen, pipedClosed bool
-	pipeApp := apprun.NewScript("pipe",
-		apprun.WithIO(pr, &stdout, &stderr),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	pipeApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
 		return func() error {
 			pipedOpen = c.HasPipedStdin()
 			_ = pr.Close()
 			pipedClosed = c.HasPipedStdin()
 			return nil
 		}
-	})
+	}, "pipe", "",
+		apprun.WithIO(pr, &stdout, &stderr),
+		apprun.WithSignals(),
+	)
 	if err := pipeApp.RunArgs(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -711,35 +727,34 @@ func TestConfigDotEnvLogLevelsIOAndGetters(t *testing.T) {
 func TestFlagParsingClustersErrorsAndCollisions(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 
-	// Test bool=false, float64 CLI flag, short -s=val, short cluster -vv, and Args() with unconsumed flag.
+	// Test bool=false, float64 CLI flag, short -s=val, short cluster -vv, and unconsumed flag.
 	var gotBool bool
 	var gotFloat float64
 	var gotShort string
-	var gotArgs []string
-	app := apprun.NewScript("flags",
-		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	var gotTags []string
+	app := apprun.NewScript(func(c *apprun.Cmd) func() error {
 		gotBool = c.RegisterBool("flag", "f", true, "bool flag")
 		gotFloat = c.RegisterFloat64("rate", "r", 0, "float flag")
 		gotShort = c.RegisterString("short", "s", "", "short flag")
-		gotArgs = c.Args()
+		gotTags = c.RegisterStrings("tags", "t", nil, "tags")
 		return func() error { return nil }
-	})
-	if err := app.RunArgs(context.Background(), []string{"-f=false", "--rate", "3.25", "-s=ok", "-vf", "pos1"}); err != nil {
+	}, "flags", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSignals(),
+	)
+	if err := app.RunArgs(context.Background(), []string{"-f=false", "--rate", "3.25", "-s=ok", "-vf", "--tags", "one", "two", "three"}); err != nil {
 		t.Fatal(err)
 	}
-	if !gotBool || gotFloat != 3.25 || gotShort != "ok" || !reflect.DeepEqual(gotArgs, []string{"pos1"}) {
-		t.Fatalf("unexpected flag parse: bool=%v float=%v short=%q args=%v", gotBool, gotFloat, gotShort, gotArgs)
+	if !gotBool || gotFloat != 3.25 || gotShort != "ok" || !reflect.DeepEqual(gotTags, []string{"one", "two", "three"}) {
+		t.Fatalf("unexpected flag parse: bool=%v float=%v short=%q tags=%v", gotBool, gotFloat, gotShort, gotTags)
 	}
-	if err := app.RunArgs(context.Background(), []string{"--flag=false", "-vv", "pos1"}); err != nil {
+	if err := app.RunArgs(context.Background(), []string{"--flag=false", "-vv"}); err != nil {
 		t.Fatal(err)
 	}
 	if gotBool {
 		t.Fatalf("expected gotBool=false")
 	}
-	// Trigger remainingPositionals skipping an unconsumed flag before "--".
-	if err := app.RunArgs(context.Background(), []string{"--unknown", "pos1"}); err == nil {
+	if err := app.RunArgs(context.Background(), []string{"--unknown"}); err == nil {
 		t.Fatal("expected unknown flag error")
 	}
 
@@ -754,10 +769,7 @@ func TestFlagParsingClustersErrorsAndCollisions(t *testing.T) {
 		{"--durs", "1s,,bad"},
 	}
 	for _, args := range badArgs {
-		badApp := apprun.NewScript("bad",
-			apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-			apprun.WithSignals(),
-		).AddScript(func(c *apprun.Cmd) func() error {
+		badApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
 			_ = c.RegisterBool("flag", "f", false, "")
 			_ = c.RegisterFloat64("rate", "r", 0, "")
 			_ = c.RegisterString("short", "s", "", "")
@@ -765,7 +777,10 @@ func TestFlagParsingClustersErrorsAndCollisions(t *testing.T) {
 			_ = c.RegisterInts("ints", "", nil, "")
 			_ = c.RegisterDurations("durs", "", nil, "")
 			return func() error { return nil }
-		})
+		}, "bad", "",
+			apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+			apprun.WithSignals(),
+		)
 		if err := badApp.RunArgs(context.Background(), args); err == nil {
 			t.Fatalf("expected error for args %v", args)
 		}
@@ -775,25 +790,21 @@ func TestFlagParsingClustersErrorsAndCollisions(t *testing.T) {
 	cfg := appconf.New()
 	cfg.SetDefault("count", 1)
 	cfg.Set("count", "not-an-int", appconf.SourceFile)
-	cfgApp := apprun.NewScript("cfgerr",
+	cfgApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		_ = c.RegisterInt("count", "", 1, "")
+		return func() error { return nil }
+	}, "cfgerr", "",
 		apprun.WithConfig(cfg),
 		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
 		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
-		_ = c.RegisterInt("count", "", 1, "")
-		return func() error { return nil }
-	})
+	)
 	if err := cfgApp.RunArgs(context.Background(), nil); err == nil {
 		t.Fatal("expected config lookup error")
 	}
 
 	// Config precedence excluding SourceDefault hits lookupOrDefault !ok fallback.
 	noDefCfg := appconf.New(appconf.WithPrecedence(appconf.SourceFlag))
-	noDefApp := apprun.NewScript("nodef",
-		apprun.WithConfig(noDefCfg),
-		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	noDefApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
 		v := c.RegisterString("item", "", "fallback", "item")
 		return func() error {
 			if v != "fallback" {
@@ -801,16 +812,20 @@ func TestFlagParsingClustersErrorsAndCollisions(t *testing.T) {
 			}
 			return nil
 		}
-	})
+	}, "nodef", "",
+		apprun.WithConfig(noDefCfg),
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSignals(),
+	)
 	if err := noDefApp.RunArgs(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 
 	// Global flag registration collision via WithGlobalString.
-	globalConflict := apprun.NewScript("gc",
-		apprun.WithGlobalString("help", "", "", "dup"),
+	globalConflict := apprun.NewScript(func(c *apprun.Cmd) func() error { return nil }, "gc", "",
+		apprun.WithGlobalString("version", "", "", "dup"),
 		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error { return nil })
+	)
 	if err := globalConflict.RunArgs(context.Background(), nil); err == nil {
 		t.Fatal("expected global flag collision error")
 	}
@@ -820,7 +835,7 @@ func TestFlagParsingClustersErrorsAndCollisions(t *testing.T) {
 	regCases := []func(c *apprun.Cmd){
 		func(c *apprun.Cmd) { _ = c.RegisterString("", "", "", "") },
 		func(c *apprun.Cmd) { _ = c.RegisterString("foo", "ab", "", "") },
-		func(c *apprun.Cmd) { _ = c.RegisterBool("myhelp", "h", false, "") },
+		func(c *apprun.Cmd) { _ = c.RegisterBool("myver", "V", false, "") },
 		func(c *apprun.Cmd) {
 			_ = c.RegisterString("dup", "", "", "")
 			_ = c.RegisterString("dup", "", "", "")
@@ -831,72 +846,89 @@ func TestFlagParsingClustersErrorsAndCollisions(t *testing.T) {
 		},
 	}
 	for i, fn := range regCases {
-		rApp := apprun.NewScript("reg", apprun.WithSignals()).AddScript(func(c *apprun.Cmd) func() error {
+		rApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
 			fn(c)
 			return func() error { return nil }
-		})
+		}, "reg", "", apprun.WithSignals())
 		if err := rApp.RunArgs(context.Background(), nil); err == nil {
 			t.Fatalf("case %d: expected flag registration error", i)
 		}
 	}
 
-	// Negative arg bounds clamp to 0.
-	boundsApp := apprun.NewScript("bounds", apprun.WithSignals()).AddScript(func(c *apprun.Cmd) func() error {
-		c.ExactArgs(-1)
-		c.MinArgs(-1)
-		c.MaxArgs(-1)
-		return func() error { return nil }
-	})
-	if err := boundsApp.RunArgs(context.Background(), []string{"extra"}); err == nil {
-		t.Fatal("expected MaxArgs(0) error")
+	// Singular flag with 2 values, plural flag with 0 values, and inline=val followed by stray value must fail.
+	arityBad := [][]string{
+		{"--short", "a", "b"},
+		{"--tags"},
+		{"--short=a", "extra"},
+		{"--flag", "extra"},
+		{"-vf", "extra"},
+	}
+	for _, args := range arityBad {
+		if err := app.RunArgs(context.Background(), args); err == nil {
+			t.Fatalf("expected error for args %v", args)
+		}
 	}
 }
 
-func TestSubcommandsHelpInheritedFlagsAndDoubleDash(t *testing.T) {
+func TestSubcommandsHelpInheritedFlagsAndStrictParsing(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	var rootArgs []string
 
 	makeCLI := func() *apprun.App {
 		stdout.Reset()
 		stderr.Reset()
-		return apprun.NewCLI("cli",
-			apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-			apprun.WithSignals(),
-		).AddScript(func(c *apprun.Cmd) func() error {
+		return apprun.NewCLI(func(c *apprun.Cmd) func() error {
 			c.AddSummary("cli")
-			_ = c.RegisterBool("root-flag", "r", true, "root non-zero flag")
-			c.RegisterCommand("group", "group cmd", func(g *apprun.Cmd) func() error {
-				g.RegisterCommand("leaf", "leaf cmd", func(l *apprun.Cmd) func() error {
+			_ = c.RegisterPersistentBool("root-flag", "r", true, "root non-zero flag")
+			_ = c.RegisterBool("local-only", "L", false, "root local only")
+			c.AddSubCommand("group", "group cmd", func(g *apprun.Cmd) func() error {
+				g.AddSubCommand("leaf", "leaf cmd", func(l *apprun.Cmd) func() error {
 					_ = l.RegisterString("leaf-opt", "", "abc", "leaf opt")
 					_ = l.RegisterStrings("leaf-tags", "", nil, "leaf tags")
+					_ = l.RegisterBool("local-only", "L", false, "leaf local override")
 					return func() error { return nil }
 				})
 				return nil
 			})
-			c.RegisterCommand("bad", "bad cmd", func(b *apprun.Cmd) func() error {
+			c.AddSubCommand("bad", "bad cmd", func(b *apprun.Cmd) func() error {
 				_ = b.RegisterString("", "", "", "")
 				return nil
 			})
 			return func() error {
-				rootArgs = c.Args()
 				return nil
 			}
-		})
+		}, "cli", "",
+			apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+			apprun.WithSignals(),
+		)
 	}
 
-	// 3-level hierarchy: group has no local flags, leaf should still print Inherited Flags from root.
-	if err := makeCLI().RunArgs(context.Background(), []string{"help", "group", "leaf"}); err != nil {
+	// 3-level hierarchy: group has no local flags, leaf help displays Inherited Flags from root
+	// (only persistent flags, never local-only).
+	if err := makeCLI().RunArgs(context.Background(), []string{"group", "leaf", "help"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(stdout.String(), "Inherited Flags:") || !strings.Contains(stdout.String(), "--root-flag") {
-		t.Fatalf("expected Inherited Flags in leaf help, got:\n%s", stdout.String())
+	if !strings.Contains(stdout.String(), "Inherited Flags:") || !strings.Contains(stdout.String(), "--root-flag") || strings.Contains(stdout.String(), "--local-only\troot") {
+		t.Fatalf("expected Inherited Flags (persistent only) in leaf help, got:\n%s", stdout.String())
 	}
 
-	// Root help via "help" subcommand, "--help", and invoking group with no subcommand.
+	// Group help also works (`group help`) and lists `help` under Commands.
+	if err := makeCLI().RunArgs(context.Background(), []string{"group", "help"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), "help") || !strings.Contains(stdout.String(), "leaf") {
+		t.Fatalf("expected group help to list leaf and help, got:\n%s", stdout.String())
+	}
+
+	// Root local flag rejected on child that doesn't define it, allowed on leaf that redefines it.
+	if err := makeCLI().RunArgs(context.Background(), []string{"group", "--local-only"}); err == nil {
+		t.Fatal("expected root local-only flag to be rejected on group")
+	}
+	if err := makeCLI().RunArgs(context.Background(), []string{"group", "leaf", "-L"}); err != nil {
+		t.Fatalf("expected leaf to accept its own -L flag, got %v", err)
+	}
+
+	// Root help via "help" subcommand, invoking group with no subcommand, and --version.
 	if err := makeCLI().RunArgs(context.Background(), []string{"help"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := makeCLI().RunArgs(context.Background(), []string{"--help"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := makeCLI().RunArgs(context.Background(), []string{"group"}); err != nil {
@@ -909,52 +941,44 @@ func TestSubcommandsHelpInheritedFlagsAndDoubleDash(t *testing.T) {
 		t.Fatalf("expected 'cli dev', got %q", stdout.String())
 	}
 
-	// Unknown help topic and broken subcommand in help/run.
+	// Unknown help topic, extra token after version/subcmd help, and broken subcommand.
 	if err := makeCLI().RunArgs(context.Background(), []string{"help", "nope"}); err == nil {
 		t.Fatal("expected unknown help topic error")
 	}
-	if err := makeCLI().RunArgs(context.Background(), []string{"help", "bad"}); err == nil {
-		t.Fatal("expected subcommand registration error in help")
+	if err := makeCLI().RunArgs(context.Background(), []string{"group", "help", "leaf"}); err == nil {
+		t.Fatal("expected unexpected argument after help error")
 	}
 	if err := makeCLI().RunArgs(context.Background(), []string{"bad"}); err == nil {
 		t.Fatal("expected subcommand registration error in run")
 	}
 
-	// "--" prevents dispatching help/version/subcommands as commands.
-	if err := makeCLI().RunArgs(context.Background(), []string{"--", "help", "version", "group"}); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(rootArgs, []string{"help", "version", "group"}) {
-		t.Fatalf("expected positional args after --, got %v", rootArgs)
-	}
-
 	// Nil closure with no subcommands succeeds.
-	nilClosureApp := apprun.NewScript("nilc",
+	nilClosureApp := apprun.NewScript(func(c *apprun.Cmd) func() error { return nil }, "nilc", "",
 		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
 		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error { return nil })
+	)
 	if err := nilClosureApp.RunArgs(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 
-	// RegisterCommand validation errors.
+	// AddSubCommand validation errors (help reserved on subcommands too, version on root).
 	cmdErrCases := []func(c *apprun.Cmd){
-		func(c *apprun.Cmd) { c.RegisterCommand("  ", "", func(*apprun.Cmd) func() error { return nil }) },
-		func(c *apprun.Cmd) { c.RegisterCommand("nilfn", "", nil) },
-		func(c *apprun.Cmd) { c.RegisterCommand("help", "", func(*apprun.Cmd) func() error { return nil }) },
-		func(c *apprun.Cmd) { c.RegisterCommand("version", "", func(*apprun.Cmd) func() error { return nil }) },
+		func(c *apprun.Cmd) { c.AddSubCommand("  ", "", func(*apprun.Cmd) func() error { return nil }) },
+		func(c *apprun.Cmd) { c.AddSubCommand("nilfn", "", nil) },
+		func(c *apprun.Cmd) { c.AddSubCommand("help", "", func(*apprun.Cmd) func() error { return nil }) },
+		func(c *apprun.Cmd) { c.AddSubCommand("version", "", func(*apprun.Cmd) func() error { return nil }) },
 		func(c *apprun.Cmd) {
-			c.RegisterCommand("dup", "", func(*apprun.Cmd) func() error { return nil })
-			c.RegisterCommand("dup", "", func(*apprun.Cmd) func() error { return nil })
+			c.AddSubCommand("dup", "", func(*apprun.Cmd) func() error { return nil })
+			c.AddSubCommand("dup", "", func(*apprun.Cmd) func() error { return nil })
 		},
 	}
 	for i, fn := range cmdErrCases {
-		app := apprun.NewCLI("cmderr", apprun.WithSignals()).AddScript(func(c *apprun.Cmd) func() error {
+		app := apprun.NewCLI(func(c *apprun.Cmd) func() error {
 			fn(c)
 			return nil
-		})
+		}, "cmderr", "", apprun.WithSignals())
 		if err := app.RunArgs(context.Background(), nil); err == nil {
-			t.Fatalf("case %d: expected RegisterCommand error", i)
+			t.Fatalf("case %d: expected AddSubCommand error", i)
 		}
 	}
 }
@@ -963,10 +987,7 @@ func TestDeferSummaryEdgesAndServerLifecycle(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 
 	// Defer(nil), DeferErr(nil), panic in defer, DeferErr error, and AddSummary idempotency.
-	app := apprun.NewScript("defers",
-		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	app := apprun.NewScript(func(c *apprun.Cmd) func() error {
 		s1 := c.AddSummary("")
 		s2 := c.AddSummary("ignored")
 		if s1 != s2 {
@@ -974,6 +995,10 @@ func TestDeferSummaryEdgesAndServerLifecycle(t *testing.T) {
 		}
 		s1.AddError(nil)
 		s1.AddError(errors.New("nonfatal"))
+		c.AddError(errors.New("via-cmd"))
+		c.AddWarning("cmd-warn")
+		s1.AddWarning("")
+		s1.AddWarningf("careful #%d", 1)
 		s1.AddLine("summary note")
 		s1.SetCounter("c", 7)
 		s1.SetField("k", "v")
@@ -982,59 +1007,63 @@ func TestDeferSummaryEdgesAndServerLifecycle(t *testing.T) {
 		c.Defer(func() { panic("defer boom") })
 		c.DeferErr(func() error { return errors.New("cleanup err") })
 		return func() error { return nil }
-	})
-	err := app.RunArgs(context.Background(), []string{"--summary-to", ""})
+	}, "defers", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSignals(),
+	)
+	err := app.RunArgs(context.Background(), nil)
 	if err == nil || !strings.Contains(err.Error(), "cleanup err") {
 		t.Fatalf("expected cleanup err, got %v", err)
 	}
 	if !strings.Contains(stdout.String(), "=== defers [ok]") ||
 		!strings.Contains(stdout.String(), "c: 7") ||
 		!strings.Contains(stdout.String(), "summary note") ||
+		!strings.Contains(stdout.String(), "warning: careful #1") ||
 		!strings.Contains(stdout.String(), "item_error: nonfatal") {
 		t.Fatalf("unexpected summary text:\n%s", stdout.String())
 	}
 
 	// Solo panic in defer sets firstErr directly.
-	soloDefer := apprun.NewScript("solodefer",
-		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	soloDefer := apprun.NewScript(func(c *apprun.Cmd) func() error {
 		c.Defer(func() { panic("solo boom") })
 		return func() error { return nil }
-	})
+	}, "solodefer", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSignals(),
+	)
 	if err := soloDefer.RunArgs(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "solo boom") {
 		t.Fatalf("expected solo defer panic error, got %v", err)
 	}
 
-	// Empty summary title with email destination and stdout write failure.
+	// Empty summary title with --always-email-summary falls back to app name in subject.
 	mailOk := &mockMailer{}
-	emptyTitleMail := apprun.NewScript("mailapp",
+	emptyTitleMail := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		c.AddSummary("")
+		return func() error { return nil }
+	}, "mailapp", "",
 		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
 		apprun.WithSummaryMailer(mailOk),
 		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
-		c.AddSummary("")
-		return func() error { return nil }
-	})
-	if err := emptyTitleMail.RunArgs(context.Background(), []string{"--summary-to", "email"}); err != nil {
+	)
+	if err := emptyTitleMail.RunArgs(context.Background(), []string{"--summary-email-to", "ops@example.com", "--always-email-summary"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(mailOk.subject, "mailapp") {
-		t.Fatalf("expected app name fallback in subject, got %q", mailOk.subject)
+	if len(mailOk.emails) != 1 || !strings.Contains(mailOk.emails[0].subject, "mailapp") {
+		t.Fatalf("expected app name fallback in subject, got %+v", mailOk.emails)
 	}
 
-	writeFailApp := apprun.NewScript("wfail",
-		apprun.WithIO(strings.NewReader(""), errWriter{}, &stderr),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	writeFailApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
 		c.AddSummary("wfail")
 		return func() error { return nil }
-	})
+	}, "wfail", "",
+		apprun.WithIO(strings.NewReader(""), errWriter{}, &stderr),
+		apprun.WithSignals(),
+	)
 	if err := writeFailApp.RunArgs(context.Background(), nil); err == nil {
 		t.Fatal("expected stdout write failure")
 	}
 
-	// Summary format none / invalid / json error / invalid dest / missing mailer / mailer error.
+	// Summary format none / invalid / json error / missing mailer / mailer error.
 	failingMailer := &errMailer{err: errors.New("smtp down")}
 	for _, tc := range []struct {
 		name    string
@@ -1044,24 +1073,24 @@ func TestDeferSummaryEdgesAndServerLifecycle(t *testing.T) {
 		wantErr string
 	}{
 		{name: "none", args: []string{"--summary-format", "none"}},
-		{name: "bad-format", args: []string{"--summary-format", "xml"}, wantErr: "unknown summary format"},
-		{name: "bad-dest", args: []string{"--summary-to", "pager"}, wantErr: "unknown summary destination"},
-		{name: "no-mailer", args: []string{"--summary-to", "email"}, wantErr: "no SummaryMailer configured"},
-		{name: "mailer-err", args: []string{"--summary-to", "email"}, mailer: failingMailer, wantErr: "smtp down"},
+		{name: "bad-format", args: []string{"--summary-format", "xml"}, wantErr: "invalid value"},
+		{name: "always-without-to", args: []string{"--always-email-summary"}, wantErr: "requires --summary-email-to"},
+		{name: "no-mailer", args: []string{"--summary-email-to", "ops@example.com"}, wantErr: "no SummaryMailer configured"},
+		{name: "mailer-err", args: []string{"--summary-email-to", "ops@example.com", "--always-email-summary"}, mailer: failingMailer, wantErr: "smtp down"},
 		{name: "json-err", args: []string{"--summary-format", "json"}, badJSON: true, wantErr: "unsupported type"},
 	} {
 		stdout.Reset()
-		sApp := apprun.NewScript("sum",
-			apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-			apprun.WithSummaryMailer(tc.mailer),
-			apprun.WithSignals(),
-		).AddScript(func(c *apprun.Cmd) func() error {
+		sApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
 			sum := c.AddSummary("sum")
 			if tc.badJSON {
 				sum.SetField("bad", make(chan int))
 			}
 			return func() error { return nil }
-		})
+		}, "sum", "",
+			apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+			apprun.WithSummaryMailer(tc.mailer),
+			apprun.WithSignals(),
+		)
 		got := sApp.RunArgs(context.Background(), tc.args)
 		if tc.wantErr == "" && got != nil {
 			t.Fatalf("%s: unexpected err %v", tc.name, got)
@@ -1074,16 +1103,16 @@ func TestDeferSummaryEdgesAndServerLifecycle(t *testing.T) {
 	// Interrupted run with non-nil return error sets [interrupted].
 	stdout.Reset()
 	ctx, cancel := context.WithCancel(context.Background())
-	intApp := apprun.NewScript("int",
-		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	intApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
 		c.AddSummary("int")
 		return func() error {
 			cancel()
 			return errors.New("aborted")
 		}
-	})
+	}, "int", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSignals(),
+	)
 	if err := intApp.RunArgs(ctx, nil); err == nil {
 		t.Fatal("expected aborted error")
 	}
@@ -1092,24 +1121,24 @@ func TestDeferSummaryEdgesAndServerLifecycle(t *testing.T) {
 	}
 
 	// ModeServer: error return, panic, and shutdown timeout.
-	errSrv := apprun.NewServer("srv",
+	errSrv := apprun.NewServer(func(c *apprun.Cmd) func() error {
+		return func() error { return errors.New("bind failed") }
+	}, "srv", "",
 		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
 		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
-		return func() error { return errors.New("bind failed") }
-	})
+	)
 	if err := errSrv.RunArgs(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "bind failed") {
 		t.Fatalf("expected bind failed, got %v", err)
 	}
 
 	stdout.Reset()
-	panicSrv := apprun.NewServer("srv",
-		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	panicSrv := apprun.NewServer(func(c *apprun.Cmd) func() error {
 		c.AddSummary("srv")
 		return func() error { panic("srv boom") }
-	})
+	}, "srv", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSignals(),
+	)
 	if err := panicSrv.RunArgs(context.Background(), nil); apprun.ExitCode(err) != 2 {
 		t.Fatalf("expected exit code 2, got %v", err)
 	}
@@ -1120,17 +1149,17 @@ func TestDeferSummaryEdgesAndServerLifecycle(t *testing.T) {
 	timeoutCtx, timeoutCancel := context.WithCancel(context.Background())
 	started := make(chan struct{})
 	release := make(chan struct{})
-	timeoutSrv := apprun.NewServer("srv",
-		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
-		apprun.WithShutdownTimeout(20*time.Millisecond),
-		apprun.WithSignals(),
-	).AddScript(func(c *apprun.Cmd) func() error {
+	timeoutSrv := apprun.NewServer(func(c *apprun.Cmd) func() error {
 		return func() error {
 			close(started)
 			<-release
 			return nil
 		}
-	})
+	}, "srv", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithShutdownTimeout(20*time.Millisecond),
+		apprun.WithSignals(),
+	)
 	done := make(chan error, 1)
 	go func() { done <- timeoutSrv.RunArgs(timeoutCtx, nil) }()
 	<-started
@@ -1235,7 +1264,7 @@ func TestSMTPMailerErrorAndAuthPaths(t *testing.T) {
 	if err := runPipe(false, "b", func(s net.Conn) {
 		_, _ = s.Write([]byte("220 localhost ESMTP\r\n"))
 		r := bufio.NewReader(s)
-		for i := 0; i < 3; i++ {
+		for range 3 {
 			_, _ = r.ReadString('\n')
 			_, _ = s.Write([]byte("250 OK\r\n"))
 		}
@@ -1248,7 +1277,7 @@ func TestSMTPMailerErrorAndAuthPaths(t *testing.T) {
 	if err := runPipe(false, strings.Repeat("x", 16384), func(s net.Conn) {
 		_, _ = s.Write([]byte("220 localhost ESMTP\r\n"))
 		r := bufio.NewReader(s)
-		for i := 0; i < 3; i++ {
+		for range 3 {
 			_, _ = r.ReadString('\n')
 			_, _ = s.Write([]byte("250 OK\r\n"))
 		}
@@ -1261,7 +1290,7 @@ func TestSMTPMailerErrorAndAuthPaths(t *testing.T) {
 	if err := runPipe(false, "small", func(s net.Conn) {
 		_, _ = s.Write([]byte("220 localhost ESMTP\r\n"))
 		r := bufio.NewReader(s)
-		for i := 0; i < 3; i++ {
+		for range 3 {
 			_, _ = r.ReadString('\n')
 			_, _ = s.Write([]byte("250 OK\r\n"))
 		}
@@ -1279,5 +1308,385 @@ func TestSMTPMailerErrorAndAuthPaths(t *testing.T) {
 		}
 	}); err == nil {
 		t.Fatal("expected wc.Close error")
+	}
+}
+
+func TestWithNoDefaultFlagsAndPersistentFlags(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+
+	minApp := apprun.NewCLI(func(c *apprun.Cmd) func() error {
+		envVal := c.RegisterString("env", "e", "custom", "custom env flag")
+		cfgVal := c.RegisterBool("config", "c", false, "custom bool c")
+		return func() error {
+			if envVal != "prod" || !cfgVal || !c.GetBool("custom-global") {
+				return errors.New("expected custom -e, -c, and global bool without default global collisions")
+			}
+			return nil
+		}
+	}, "minimal", "initial desc",
+		apprun.WithDescription("overridden desc"),
+		apprun.WithGlobalBool("custom-global", "", false, "custom global bool"),
+		apprun.WithNoDefaultFlags(),
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSignals(),
+	)
+	if err := minApp.RunArgs(context.Background(), []string{"-e", "prod", "-c", "--custom-global"}); err != nil {
+		t.Fatalf("WithNoDefaultFlags failed: %v", err)
+	}
+	if err := minApp.RunArgs(context.Background(), []string{"help", "--bogus"}); err == nil {
+		t.Fatal("expected help --bogus error")
+	}
+	if err := minApp.RunArgs(context.Background(), []string{"version", "extra"}); err == nil {
+		t.Fatal("expected version extra arg error")
+	}
+
+	var gotStr, gotSubStr string
+	var gotInt int
+	var gotI64 int64
+	var gotF64 float64
+	var gotDur time.Duration
+	var gotStrs []string
+	var gotInts []int
+	var gotDurs []time.Duration
+
+	pApp := apprun.NewCLI(func(c *apprun.Cmd) func() error {
+		_ = c.RegisterPersistentString("tenant", "T", "acme", "tenant")
+		_ = c.RegisterPersistentInt("retries", "", 1, "retries")
+		_ = c.RegisterPersistentInt64("max-bytes", "", 1024, "max bytes")
+		_ = c.RegisterPersistentFloat64("threshold", "", 0.5, "threshold")
+		_ = c.RegisterPersistentDuration("timeout", "", time.Second, "timeout")
+		_ = c.RegisterPersistentStrings("labels", "", []string{"a"}, "labels")
+		_ = c.RegisterPersistentInts("codes", "", []int{200}, "codes")
+		_ = c.RegisterPersistentDurations("backoffs", "", []time.Duration{time.Millisecond}, "backoffs")
+		c.AddSubCommand("run", "run task", func(sub *apprun.Cmd) func() error {
+			return func() error {
+				gotStr = sub.GetString("tenant")
+				gotInt = sub.GetInt("retries")
+				gotI64 = sub.GetInt64("max-bytes")
+				gotF64 = sub.GetFloat64("threshold")
+				gotDur = sub.GetDuration("timeout")
+				gotStrs = sub.GetStrings("labels")
+				gotInts = sub.GetInts("codes")
+				gotDurs = sub.GetDurations("backoffs")
+				gotSubStr = gotStr
+				return nil
+			}
+		})
+		return nil
+	}, "pers", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSignals(),
+	)
+
+	if err := pApp.RunArgs(context.Background(), []string{
+		"run", "-T", "globex", "--retries", "3", "--max-bytes", "2048",
+		"--threshold", "0.75", "--timeout", "2s", "--labels", "x,y",
+		"--codes", "200,201", "--backoffs", "5ms,10ms",
+	}); err != nil {
+		t.Fatalf("persistent flags run failed: %v", err)
+	}
+	if gotSubStr != "globex" || gotInt != 3 || gotI64 != 2048 || gotF64 != 0.75 ||
+		gotDur != 2*time.Second || !reflect.DeepEqual(gotStrs, []string{"x", "y"}) ||
+		!reflect.DeepEqual(gotInts, []int{200, 201}) ||
+		!reflect.DeepEqual(gotDurs, []time.Duration{5 * time.Millisecond, 10 * time.Millisecond}) {
+		t.Fatalf("unexpected persistent values")
+	}
+
+	// Persistent name/short collision in child must fail.
+	collApp := apprun.NewCLI(func(c *apprun.Cmd) func() error {
+		_ = c.RegisterPersistentString("tenant", "T", "acme", "tenant")
+		c.AddSubCommand("child1", "", func(sub *apprun.Cmd) func() error {
+			_ = sub.RegisterString("tenant", "", "", "dup")
+			return nil
+		})
+		c.AddSubCommand("child2", "", func(sub *apprun.Cmd) func() error {
+			_ = sub.RegisterString("other", "T", "", "dup short")
+			return nil
+		})
+		return nil
+	}, "coll", "", apprun.WithSignals())
+	if err := collApp.RunArgs(context.Background(), []string{"child1"}); err == nil || !strings.Contains(err.Error(), "persistent flag") {
+		t.Fatalf("expected persistent name collision error, got %v", err)
+	}
+	if err := collApp.RunArgs(context.Background(), []string{"child2"}); err == nil || !strings.Contains(err.Error(), "persistent flag") {
+		t.Fatalf("expected persistent short collision error, got %v", err)
+	}
+}
+
+func TestFlagOptionsDependenciesAndPluralParsing(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+
+	newRuleApp := func() *apprun.App {
+		stdout.Reset()
+		stderr.Reset()
+		return apprun.NewScript(func(c *apprun.Cmd) func() error {
+			_ = c.RegisterString("api-key", "", "", "API token", apprun.Required())
+			_ = c.RegisterString("mode", "", "fast", "sync mode",
+				apprun.OneOf("fast", "strict"),
+				apprun.RequiresWhen("strict", "confirm"),
+			)
+			_ = c.RegisterBool("confirm", "", false, "confirm strict mode")
+			_ = c.RegisterBool("force", "f", false, "force write", apprun.ConflictsWith("dry"))
+			_ = c.RegisterBool("dry", "", false, "extra dry flag")
+			_ = c.RegisterInts("ports", "", nil, "service ports", apprun.RequiresWhen("443", "tls-cert"))
+			_ = c.RegisterString("tls-cert", "", "", "TLS certificate path")
+			_ = c.RegisterDurations("windows", "", nil, "retry windows", apprun.OneOf("1s", "5s"))
+			_ = c.RegisterStrings("roles", "", nil, "roles", apprun.OneOf("admin", "viewer"))
+			return func() error { return nil }
+		}, "ruleapp", "rules demo",
+			apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+			apprun.WithSignals(),
+		)
+	}
+
+	// Required flag still allows help and --version, and help includes rule metadata.
+	if err := newRuleApp().RunArgs(context.Background(), []string{"help"}); err != nil {
+		t.Fatalf("help should bypass Required check: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "required") || !strings.Contains(stdout.String(), "conflicts with --dry") {
+		t.Fatalf("expected flag rule metadata in help, got:\n%s", stdout.String())
+	}
+	if err := newRuleApp().RunArgs(context.Background(), []string{"--version"}); err != nil {
+		t.Fatalf("--version should bypass Required check: %v", err)
+	}
+
+	// Missing required flag, OneOf mismatch, RequiresWhen mismatch, ConflictsWith, and cluster extra value.
+	cases := []struct {
+		args    []string
+		wantErr string
+	}{
+		{args: nil, wantErr: "missing required flag --api-key"},
+		{args: []string{"--api-key", "k", "--mode", "bogus"}, wantErr: "invalid value"},
+		{args: []string{"--api-key", "k", "--mode", "strict"}, wantErr: "--mode=strict requires --confirm"},
+		{args: []string{"--api-key", "k", "--ports", "80", "443"}, wantErr: "--ports=443 requires --tls-cert"},
+		{args: []string{"--api-key", "k", "--windows", "2s"}, wantErr: "invalid value"},
+		{args: []string{"--api-key", "k", "--force", "--dry"}, wantErr: "cannot be used together"},
+		{args: []string{"--api-key", "k", "--mode", "fast", "strict"}, wantErr: "accepts 1 value"},
+		{args: []string{"--api-key", "k", "-vv", "extra"}, wantErr: "does not take a value"},
+		{args: []string{"--api-key", "k", "--roles", "superuser"}, wantErr: "invalid value"},
+	}
+	for _, tc := range cases {
+		err := newRuleApp().RunArgs(context.Background(), tc.args)
+		if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Fatalf("args=%v: expected %q, got %v", tc.args, tc.wantErr, err)
+		}
+	}
+
+	// Valid combination succeeds.
+	if err := newRuleApp().RunArgs(context.Background(), []string{
+		"--api-key", "secret",
+		"--mode", "strict", "--confirm",
+		"--ports", "80", "443", "--tls-cert", "/tmp/cert.pem",
+		"--windows", "1s", "5s",
+	}); err != nil {
+		t.Fatalf("expected valid rules combination to pass, got %v", err)
+	}
+
+	// Empty-value branch in formatFlagValues with RequiresWhen("x") and WithNoDefaultFlags + empty-name help.
+	noDefApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		_ = c.RegisterString("opt", "", "", "optional", apprun.RequiresWhen("go", "other"))
+		_ = c.RegisterString("other", "", "", "other")
+		c.AddSummary("nodef")
+		return func() error { return nil }
+	}, "nodef", "",
+		apprun.WithNoDefaultFlags(),
+		apprun.WithEnvPrefix(""),
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSignals(),
+	)
+	if err := noDefApp.RunArgs(context.Background(), []string{"help"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := noDefApp.RunArgs(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSummaryZeroSuppressionAndWarnErrorEmails(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+
+	// Zero summary prints to stdout but does not send email unless --always-email-summary is passed.
+	mailer := &mockMailer{}
+	var customUpdated int64
+	zeroApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		sum := c.AddSummary("cron-sync")
+		sum.SetField("env", c.GetString("env"))
+		sum.SetCounter("checked", 0)
+		return func() error {
+			return nil
+		}
+	}, "cron", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSummaryMailer(mailer),
+		apprun.WithSignals(),
+	)
+	if err := zeroApp.RunArgs(context.Background(), []string{"--summary-email-to", "ops@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), "=== cron-sync [ok]") {
+		t.Fatalf("expected summary on stdout even when zero, got %q", stdout.String())
+	}
+	if len(mailer.emails) != 0 {
+		t.Fatalf("expected zero summary not to send email, got %+v", mailer.emails)
+	}
+
+	// Non-empty line alone triggers defaultShouldEmail.
+	lineApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		sum := c.AddSummary("cron-line")
+		return func() error {
+			sum.AddLine("synced records")
+			return nil
+		}
+	}, "cronl", "", apprun.WithIO(strings.NewReader(""), &stdout, &stderr), apprun.WithSummaryMailer(mailer), apprun.WithSignals())
+	if err := lineApp.RunArgs(context.Background(), []string{"--summary-email-to", "ops@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(mailer.emails) != 1 || !strings.Contains(mailer.emails[0].body, "synced records") {
+		t.Fatalf("expected summary email when line added, got %+v", mailer.emails)
+	}
+
+	// Custom SetShouldEmail allows non-work counters (like fetched=5, updated=0) to suppress email.
+	stdout.Reset()
+	mailer.emails = nil
+	customApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		sum := c.AddSummary("cron-custom")
+		sum.SetShouldEmail(func(snap apprun.SummarySnapshot) bool {
+			return snap.Counters["updated"] > 0 || snap.Error != ""
+		})
+		return func() error {
+			sum.SetCounter("fetched", 5)
+			sum.SetCounter("updated", customUpdated)
+			return nil
+		}
+	}, "cronc", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSummaryMailer(mailer),
+		apprun.WithSignals(),
+	)
+	if err := customApp.RunArgs(context.Background(), []string{"--summary-email-to", "ops@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(mailer.emails) != 0 {
+		t.Fatalf("expected custom zero heuristic to suppress email, got %+v", mailer.emails)
+	}
+	customUpdated = 2
+	if err := customApp.RunArgs(context.Background(), []string{"--summary-email-to", "ops@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(mailer.emails) != 1 || !strings.Contains(mailer.emails[0].body, "updated: 2") {
+		t.Fatalf("expected custom heuristic to email when updated=2, got %+v", mailer.emails)
+	}
+
+	// Registration order of Defer vs AddSummary: defers always log/run before summary flush.
+	var combinedOut bytes.Buffer
+	orderApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		c.Defer(func() {
+			slog.Info("final cleanup log")
+		})
+		// AddSummary called AFTER Defer, and writes to the same buffer to verify ordering.
+		c.AddSummary("ordered")
+		return func() error { return nil }
+	}, "orderapp", "",
+		apprun.WithIO(strings.NewReader(""), &combinedOut, &combinedOut),
+		apprun.WithSignals(),
+	)
+	if err := orderApp.RunArgs(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	logIdx := strings.Index(combinedOut.String(), "final cleanup log")
+	sumIdx := strings.Index(combinedOut.String(), "=== ordered [ok]")
+	if logIdx < 0 || sumIdx < 0 || sumIdx < logIdx {
+		t.Fatalf("expected cleanup log before summary flush regardless of Defer/AddSummary order, got:\n%s", combinedOut.String())
+	}
+
+	// Error and warning emails with AddSummary -> [failed] summary printed on stdout too.
+	stdout.Reset()
+	stderr.Reset()
+	mailer.emails = nil
+	failedSumApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		c.AddSummary("job")
+		return func() error { return errors.New("sync error") }
+	}, "fjob", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSignals(),
+	)
+	if err := failedSumApp.RunArgs(context.Background(), nil); err == nil || !strings.Contains(stdout.String(), "[failed]") {
+		t.Fatalf("expected [failed] summary, got err=%v out=%q", err, stdout.String())
+	}
+
+	// Error and warning emails without AddSummary, plus WithAttrs/WithGroup + -q stderr suppression.
+	stdout.Reset()
+	stderr.Reset()
+	mailer.emails = nil
+	diagApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		return func() error {
+			c.AddWarning("")
+			c.AddWarningf("disk usage %d%%", 85)
+			c.AddError(nil)
+			c.AddError(errors.New("cache miss"))
+			slog.With("svc", "sync").WithGroup("req").Warn("slow upstream", "ms", 900)
+			slog.Error("")
+			slog.Error("write failed", "id", 42)
+			return errors.New("returned up stack")
+		}
+	}, "diagapp", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSummaryMailer(mailer),
+		apprun.WithSignals(),
+	)
+	err := diagApp.RunArgs(context.Background(), []string{
+		"-q",
+		"--error-email-to", "err@example.com",
+		"--warn-email-to", "warn@example.com",
+	})
+	if err == nil || !strings.Contains(err.Error(), "returned up stack") {
+		t.Fatalf("expected returned error, got %v", err)
+	}
+	if strings.Contains(stderr.String(), "slow upstream") {
+		t.Fatalf("expected -q to suppress warning log on stderr, got %q", stderr.String())
+	}
+	if len(mailer.emails) != 2 {
+		t.Fatalf("expected error + warn emails, got %+v", mailer.emails)
+	}
+	if !strings.Contains(mailer.emails[0].body, "cache miss") || !strings.Contains(mailer.emails[0].body, "write failed id=42") || !strings.Contains(mailer.emails[0].body, "returned up stack") {
+		t.Fatalf("unexpected error email body:\n%s", mailer.emails[0].body)
+	}
+	if !strings.Contains(mailer.emails[1].body, "disk usage 85%") || !strings.Contains(mailer.emails[1].body, "slow upstream ms=900") {
+		t.Fatalf("unexpected warn email body:\n%s", mailer.emails[1].body)
+	}
+
+	// Returned empty-message error does not add blank entry.
+	mailer.emails = nil
+	_ = apprun.NewScript(func(c *apprun.Cmd) func() error {
+		return func() error { return errors.New(" ") }
+	}, "emptyerr", "",
+		apprun.WithIO(strings.NewReader(""), &stdout, &stderr),
+		apprun.WithSummaryMailer(mailer),
+		apprun.WithSignals(),
+	).RunArgs(context.Background(), []string{"--error-email-to", "err@example.com"})
+	if len(mailer.emails) != 0 {
+		t.Fatalf("expected blank error not to trigger error email, got %+v", mailer.emails)
+	}
+
+	// Mailer delivery failures on error-email-to and warn-email-to propagate errors.
+	failErrMailer := &errMailer{err: errors.New("smtp error delivery")}
+	errApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		return func() error {
+			c.AddError(errors.New("job boom"))
+			return nil
+		}
+	}, "em", "", apprun.WithSummaryMailer(failErrMailer), apprun.WithSignals())
+	if got := errApp.RunArgs(context.Background(), []string{"--error-email-to", "err@example.com"}); got == nil || !strings.Contains(got.Error(), "smtp error delivery") {
+		t.Fatalf("expected error-email delivery failure, got %v", got)
+	}
+
+	warnApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		return func() error {
+			c.AddWarning("warn boom")
+			return nil
+		}
+	}, "wm", "", apprun.WithSummaryMailer(failErrMailer), apprun.WithSignals())
+	if got := warnApp.RunArgs(context.Background(), []string{"--warn-email-to", "warn@example.com"}); got == nil || !strings.Contains(got.Error(), "smtp error delivery") {
+		t.Fatalf("expected warn-email delivery failure, got %v", got)
 	}
 }

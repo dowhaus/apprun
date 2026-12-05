@@ -3,6 +3,7 @@ package apprun
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,6 +21,7 @@ type runState struct {
 	defers  *deferStack
 	logger  *slog.Logger
 	summary *Summary
+	diag    *diagCollector
 	globals []flagDef
 }
 
@@ -35,16 +37,13 @@ type subcommand struct {
 type Cmd struct {
 	name         string
 	description  string
-	ctx          context.Context
+	ctx          context.Context //nolint:containedctx // exposes execution context through Cmd
 	state        *runState
 	parent       *Cmd
 	flags        []flagDef
 	subcommands  []subcommand
 	regErrs      []error
-	minArgs      int
-	maxArgs      int // -1 means unlimited
-	argBoundsSet bool
-	helpTarget   *Cmd
+	isHelpCmd    bool
 	isVersionCmd bool
 }
 
@@ -55,7 +54,6 @@ func newCmd(name, description string, ctx context.Context, state *runState, pare
 		ctx:         ctx,
 		state:       state,
 		parent:      parent,
-		maxArgs:     -1,
 	}
 }
 
@@ -125,36 +123,66 @@ func (c *Cmd) DeferErr(fn func() error) {
 	c.state.defers.push(fn)
 }
 
-// AddSummary initializes a thread-safe run Summary and schedules a deferred flush
-// to stdout (or email when --summary-to is set) on normal exit, error, signal, or panic.
+// AddWarning records a warning encountered during execution for optional email delivery
+// (and adds it to the active Summary if present).
+func (c *Cmd) AddWarning(msg string) {
+	if c.state.summary != nil {
+		c.state.summary.AddWarning(msg)
+		return
+	}
+	c.state.diag.addWarning(msg)
+}
+
+// AddWarningf formats and records a warning encountered during execution.
+func (c *Cmd) AddWarningf(format string, args ...any) {
+	c.AddWarning(fmt.Sprintf(format, args...))
+}
+
+// AddError records an error encountered during execution for optional email delivery
+// (and adds it to the active Summary if present).
+func (c *Cmd) AddError(err error) {
+	if err == nil {
+		return
+	}
+	if c.state.summary != nil {
+		c.state.summary.AddError(err)
+		return
+	}
+	c.state.diag.addError(err.Error())
+}
+
+// AddSummary initializes a thread-safe run Summary that flushes to stdout
+// (and optional email via --summary-email-to) after all deferred cleanups
+// complete on normal exit, error, signal, or panic.
 func (c *Cmd) AddSummary(title string) *Summary {
 	if c.state.summary != nil {
 		return c.state.summary
 	}
-	s := newSummary(title, c.state.app, c.state.cfg)
+	s := newSummary(title, c.state.app, c.state.cfg, c.state.diag)
 	c.state.summary = s
-	c.state.defers.push(func() error {
-		return s.flush()
-	})
 	return s
 }
 
 // Summary returns the active run Summary if AddSummary has been called, or nil.
 func (c *Cmd) Summary() *Summary { return c.state.summary }
 
-// RegisterCommand attaches a subcommand to c.
-func (c *Cmd) RegisterCommand(name, summary string, fn CommandFunc) {
+// AddSubCommand attaches a subcommand to c.
+func (c *Cmd) AddSubCommand(name, summary string, fn CommandFunc) {
 	name = strings.TrimSpace(name)
 	if name == "" {
-		c.recordErr(fmt.Errorf("subcommand name cannot be empty"))
+		c.recordErr(errors.New("subcommand name cannot be empty"))
 		return
 	}
 	if fn == nil {
 		c.recordErr(fmt.Errorf("subcommand %q cannot have nil builder", name))
 		return
 	}
-	if c.parent == nil && (name == "help" || name == "version") {
-		c.recordErr(fmt.Errorf("subcommand %q is reserved as a global subcommand", name))
+	if name == "help" {
+		c.recordErr(errors.New(`subcommand "help" is reserved on all commands`))
+		return
+	}
+	if c.parent == nil && name == "version" {
+		c.recordErr(errors.New(`subcommand "version" is reserved as a root command`))
 		return
 	}
 	if _, exists := c.findSubcommand(name); exists {
@@ -173,104 +201,107 @@ func (c *Cmd) findSubcommand(name string) (subcommand, bool) {
 	return subcommand{}, false
 }
 
-// NoArgs rejects any positional arguments passed to this command.
-func (c *Cmd) NoArgs() {
-	c.argBoundsSet = true
-	c.minArgs = 0
-	c.maxArgs = 0
+func registerTyped[T any](c *Cmd, name, short string, kind FlagKind, persistent bool, def T, usage string, opts []FlagOption) T {
+	val, _ := c.registerFlag(flagDef{
+		Name:       name,
+		Short:      short,
+		Kind:       kind,
+		Default:    def,
+		Usage:      usage,
+		Persistent: persistent,
+		Rules:      buildFlagRules(opts),
+	}).(T)
+	return val
 }
 
-// ExactArgs requires exactly n positional arguments.
-func (c *Cmd) ExactArgs(n int) {
-	if n < 0 {
-		n = 0
-	}
-	c.argBoundsSet = true
-	c.minArgs = n
-	c.maxArgs = n
+// RegisterString registers a local string flag on c and returns its resolved value.
+func (c *Cmd) RegisterString(name, short, def, usage string, opts ...FlagOption) string {
+	return registerTyped(c, name, short, FlagString, false, def, usage, opts)
 }
 
-// MinArgs requires at least n positional arguments.
-func (c *Cmd) MinArgs(n int) {
-	if n < 0 {
-		n = 0
-	}
-	c.argBoundsSet = true
-	c.minArgs = n
-	c.maxArgs = -1
+// RegisterBool registers a local bool flag on c and returns its resolved value.
+func (c *Cmd) RegisterBool(name, short string, def bool, usage string, opts ...FlagOption) bool {
+	return registerTyped(c, name, short, FlagBool, false, def, usage, opts)
 }
 
-// MaxArgs allows at most n positional arguments.
-func (c *Cmd) MaxArgs(n int) {
-	if n < 0 {
-		n = 0
-	}
-	c.argBoundsSet = true
-	c.minArgs = 0
-	c.maxArgs = n
+// RegisterInt registers a local int flag on c and returns its resolved value.
+func (c *Cmd) RegisterInt(name, short string, def int, usage string, opts ...FlagOption) int {
+	return registerTyped(c, name, short, FlagInt, false, def, usage, opts)
 }
 
-// Args returns all remaining non-flag positional arguments.
-func (c *Cmd) Args() []string {
-	return c.state.tokens.remainingPositionals()
+// RegisterInt64 registers a local int64 flag on c and returns its resolved value.
+func (c *Cmd) RegisterInt64(name, short string, def int64, usage string, opts ...FlagOption) int64 {
+	return registerTyped(c, name, short, FlagInt64, false, def, usage, opts)
 }
 
-// Arg returns the i-th positional argument, or "" if out of bounds.
-func (c *Cmd) Arg(i int) string {
-	args := c.Args()
-	if i < 0 || i >= len(args) {
-		return ""
-	}
-	return args[i]
+// RegisterFloat64 registers a local float64 flag on c and returns its resolved value.
+func (c *Cmd) RegisterFloat64(name, short string, def float64, usage string, opts ...FlagOption) float64 {
+	return registerTyped(c, name, short, FlagFloat64, false, def, usage, opts)
 }
 
-func registerTyped[T any](c *Cmd, name, short string, kind FlagKind, def T, usage string) T {
-	return c.registerFlag(flagDef{Name: name, Short: short, Kind: kind, Default: def, Usage: usage}).(T)
+// RegisterDuration registers a local time.Duration flag on c and returns its resolved value.
+func (c *Cmd) RegisterDuration(name, short string, def time.Duration, usage string, opts ...FlagOption) time.Duration {
+	return registerTyped(c, name, short, FlagDuration, false, def, usage, opts)
 }
 
-// RegisterString registers a string flag and returns its resolved value.
-func (c *Cmd) RegisterString(name, short, def, usage string) string {
-	return registerTyped(c, name, short, FlagString, def, usage)
+// RegisterStrings registers a repeatable/multi-value local []string flag on c and returns its resolved value.
+func (c *Cmd) RegisterStrings(name, short string, def []string, usage string, opts ...FlagOption) []string {
+	return registerTyped(c, name, short, FlagStrings, false, def, usage, opts)
 }
 
-// RegisterBool registers a bool flag and returns its resolved value.
-func (c *Cmd) RegisterBool(name, short string, def bool, usage string) bool {
-	return registerTyped(c, name, short, FlagBool, def, usage)
+// RegisterInts registers a repeatable/multi-value local []int flag on c and returns its resolved value.
+func (c *Cmd) RegisterInts(name, short string, def []int, usage string, opts ...FlagOption) []int {
+	return registerTyped(c, name, short, FlagInts, false, def, usage, opts)
 }
 
-// RegisterInt registers an int flag and returns its resolved value.
-func (c *Cmd) RegisterInt(name, short string, def int, usage string) int {
-	return registerTyped(c, name, short, FlagInt, def, usage)
+// RegisterDurations registers a repeatable/multi-value local []time.Duration flag on c and returns its resolved value.
+func (c *Cmd) RegisterDurations(name, short string, def []time.Duration, usage string, opts ...FlagOption) []time.Duration {
+	return registerTyped(c, name, short, FlagDurations, false, def, usage, opts)
 }
 
-// RegisterInt64 registers an int64 flag and returns its resolved value.
-func (c *Cmd) RegisterInt64(name, short string, def int64, usage string) int64 {
-	return registerTyped(c, name, short, FlagInt64, def, usage)
+// RegisterPersistentString registers a persistent string flag inherited by subcommands of c.
+func (c *Cmd) RegisterPersistentString(name, short, def, usage string, opts ...FlagOption) string {
+	return registerTyped(c, name, short, FlagString, true, def, usage, opts)
 }
 
-// RegisterFloat64 registers a float64 flag and returns its resolved value.
-func (c *Cmd) RegisterFloat64(name, short string, def float64, usage string) float64 {
-	return registerTyped(c, name, short, FlagFloat64, def, usage)
+// RegisterPersistentBool registers a persistent bool flag inherited by subcommands of c.
+func (c *Cmd) RegisterPersistentBool(name, short string, def bool, usage string, opts ...FlagOption) bool {
+	return registerTyped(c, name, short, FlagBool, true, def, usage, opts)
 }
 
-// RegisterDuration registers a time.Duration flag and returns its resolved value.
-func (c *Cmd) RegisterDuration(name, short string, def time.Duration, usage string) time.Duration {
-	return registerTyped(c, name, short, FlagDuration, def, usage)
+// RegisterPersistentInt registers a persistent int flag inherited by subcommands of c.
+func (c *Cmd) RegisterPersistentInt(name, short string, def int, usage string, opts ...FlagOption) int {
+	return registerTyped(c, name, short, FlagInt, true, def, usage, opts)
 }
 
-// RegisterStrings registers a repeatable/comma-separated []string flag and returns its resolved value.
-func (c *Cmd) RegisterStrings(name, short string, def []string, usage string) []string {
-	return registerTyped(c, name, short, FlagStrings, def, usage)
+// RegisterPersistentInt64 registers a persistent int64 flag inherited by subcommands of c.
+func (c *Cmd) RegisterPersistentInt64(name, short string, def int64, usage string, opts ...FlagOption) int64 {
+	return registerTyped(c, name, short, FlagInt64, true, def, usage, opts)
 }
 
-// RegisterInts registers a repeatable/comma-separated []int flag and returns its resolved value.
-func (c *Cmd) RegisterInts(name, short string, def []int, usage string) []int {
-	return registerTyped(c, name, short, FlagInts, def, usage)
+// RegisterPersistentFloat64 registers a persistent float64 flag inherited by subcommands of c.
+func (c *Cmd) RegisterPersistentFloat64(name, short string, def float64, usage string, opts ...FlagOption) float64 {
+	return registerTyped(c, name, short, FlagFloat64, true, def, usage, opts)
 }
 
-// RegisterDurations registers a repeatable/comma-separated []time.Duration flag and returns its resolved value.
-func (c *Cmd) RegisterDurations(name, short string, def []time.Duration, usage string) []time.Duration {
-	return registerTyped(c, name, short, FlagDurations, def, usage)
+// RegisterPersistentDuration registers a persistent time.Duration flag inherited by subcommands of c.
+func (c *Cmd) RegisterPersistentDuration(name, short string, def time.Duration, usage string, opts ...FlagOption) time.Duration {
+	return registerTyped(c, name, short, FlagDuration, true, def, usage, opts)
+}
+
+// RegisterPersistentStrings registers a persistent []string flag inherited by subcommands of c.
+func (c *Cmd) RegisterPersistentStrings(name, short string, def []string, usage string, opts ...FlagOption) []string {
+	return registerTyped(c, name, short, FlagStrings, true, def, usage, opts)
+}
+
+// RegisterPersistentInts registers a persistent []int flag inherited by subcommands of c.
+func (c *Cmd) RegisterPersistentInts(name, short string, def []int, usage string, opts ...FlagOption) []int {
+	return registerTyped(c, name, short, FlagInts, true, def, usage, opts)
+}
+
+// RegisterPersistentDurations registers a persistent []time.Duration flag inherited by subcommands of c.
+func (c *Cmd) RegisterPersistentDurations(name, short string, def []time.Duration, usage string, opts ...FlagOption) []time.Duration {
+	return registerTyped(c, name, short, FlagDurations, true, def, usage, opts)
 }
 
 // GetString reads a resolved string flag or config value by name.

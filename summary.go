@@ -2,13 +2,17 @@ package apprun
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net"
 	"net/smtp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,7 +20,7 @@ import (
 	"github.com/dowhaus/appconf"
 )
 
-// SummaryMailer delivers rendered run summaries over email or custom transports.
+// SummaryMailer delivers rendered run summaries, errors, or warnings over email or custom transports.
 type SummaryMailer interface {
 	SendSummary(subject, body, toOverride string) error
 }
@@ -89,7 +93,7 @@ func (m *smtpMailer) SendSummary(subject, body, toOverride string) error {
 	to := m.to
 	if toOverride != "" {
 		var parsed []string
-		for _, part := range strings.Split(toOverride, ",") {
+		for part := range strings.SplitSeq(toOverride, ",") {
 			part = headerSanitizer.Replace(strings.TrimSpace(part))
 			if part != "" {
 				parsed = append(parsed, part)
@@ -98,9 +102,9 @@ func (m *smtpMailer) SendSummary(subject, body, toOverride string) error {
 		to = parsed
 	}
 	if m.host == "" || m.from == "" || len(to) == 0 {
-		return fmt.Errorf("apprun: incomplete SMTP config (need host, from, and to)")
+		return errors.New("apprun: incomplete SMTP config (need host, from, and to)")
 	}
-	addr := net.JoinHostPort(m.host, fmt.Sprintf("%d", m.port))
+	addr := net.JoinHostPort(m.host, strconv.Itoa(m.port))
 
 	var msg bytes.Buffer
 	fmt.Fprintf(&msg, "From: %s\r\n", headerSanitizer.Replace(m.from))
@@ -121,7 +125,8 @@ func (m *smtpMailer) SendSummary(subject, body, toOverride string) error {
 		if m.dial != nil {
 			conn, err = m.dial("tcp", addr)
 		} else {
-			conn, err = tls.Dial("tcp", addr, &tls.Config{ServerName: m.host, MinVersion: tls.VersionTLS12})
+			dialer := tls.Dialer{Config: &tls.Config{ServerName: m.host, MinVersion: tls.VersionTLS12}}
+			conn, err = dialer.DialContext(context.Background(), "tcp", addr)
 		}
 		if err != nil {
 			return err
@@ -162,27 +167,122 @@ func (m *smtpMailer) SendSummary(subject, body, toOverride string) error {
 	return smtp.SendMail(addr, auth, m.from, to, msg.Bytes())
 }
 
-// Summary collects thread-safe counters, fields, notes, and errors during a run
-// and prints/emails them via a global Defer even on crash, panic, or SIGINT.
-type Summary struct {
+type diagCollector struct {
 	mu       sync.Mutex
-	app      *App
-	cfg      *appconf.Config
-	title    string
-	started  time.Time
-	status   string
-	errMsg   string
-	disabled bool
-	counters map[string]int64
-	fields   map[string]any
-	lines    []string
+	warnings []string
 	errors   []string
 }
 
-func newSummary(title string, app *App, cfg *appconf.Config) *Summary {
+func newDiagCollector() *diagCollector {
+	return &diagCollector{}
+}
+
+func (d *diagCollector) addWarning(msg string) {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.warnings = append(d.warnings, msg)
+}
+
+func (d *diagCollector) addError(msg string) {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.errors = append(d.errors, msg)
+}
+
+func (d *diagCollector) addUniqueError(err error) {
+	msg := strings.TrimSpace(err.Error())
+	if msg == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !slices.Contains(d.errors, msg) {
+		d.errors = append(d.errors, msg)
+	}
+}
+
+func (d *diagCollector) snapshot() ([]string, []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.warnings...), append([]string(nil), d.errors...)
+}
+
+type capturingHandler struct {
+	base slog.Handler
+	diag *diagCollector
+}
+
+func (h *capturingHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return level >= slog.LevelWarn || h.base.Enabled(ctx, level)
+}
+
+func (h *capturingHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Level >= slog.LevelError {
+		h.diag.addError(formatSlogRecord(r))
+	} else if r.Level >= slog.LevelWarn {
+		h.diag.addWarning(formatSlogRecord(r))
+	}
+	if h.base.Enabled(ctx, r.Level) {
+		return h.base.Handle(ctx, r)
+	}
+	return nil
+}
+
+func (h *capturingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &capturingHandler{base: h.base.WithAttrs(attrs), diag: h.diag}
+}
+
+func (h *capturingHandler) WithGroup(name string) slog.Handler {
+	return &capturingHandler{base: h.base.WithGroup(name), diag: h.diag}
+}
+
+func formatSlogRecord(r slog.Record) string {
+	if r.NumAttrs() == 0 {
+		return r.Message
+	}
+	var b strings.Builder
+	b.WriteString(r.Message)
+	r.Attrs(func(a slog.Attr) bool {
+		fmt.Fprintf(&b, " %s=%v", a.Key, a.Value)
+		return true
+	})
+	return b.String()
+}
+
+// Summary collects thread-safe counters, fields, notes, warnings, and errors
+// during a run and prints/emails them via a global Defer even on crash, panic,
+// or SIGINT.
+type Summary struct {
+	mu          sync.Mutex
+	app         *App
+	cfg         *appconf.Config
+	diag        *diagCollector
+	title       string
+	started     time.Time
+	status      string
+	errMsg      string
+	disabled    bool
+	shouldEmail func(SummarySnapshot) bool
+	counters    map[string]int64
+	fields      map[string]any
+	lines       []string
+	warnings    []string
+	errors      []string
+}
+
+func newSummary(title string, app *App, cfg *appconf.Config, diag *diagCollector) *Summary {
 	return &Summary{
 		app:      app,
 		cfg:      cfg,
+		diag:     diag,
 		title:    title,
 		started:  time.Now().UTC(),
 		status:   "running",
@@ -204,6 +304,14 @@ func (s *Summary) setOutcome(status string, err error) {
 	if err != nil {
 		s.errMsg = err.Error()
 	}
+}
+
+// SetShouldEmail overrides the default non-zero heuristic deciding whether
+// --summary-email-to sends an email (--always-email-summary still forces sending).
+func (s *Summary) SetShouldEmail(fn func(SummarySnapshot) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.shouldEmail = fn
 }
 
 // Inc increments a named counter by 1.
@@ -244,14 +352,38 @@ func (s *Summary) AddLinef(format string, args ...any) {
 	s.AddLine(fmt.Sprintf(format, args...))
 }
 
-// AddError records a non-fatal or partial error in the summary.
+// AddWarning records a warning in the summary and diagnostic collector.
+func (s *Summary) AddWarning(msg string) {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return
+	}
+	s.mu.Lock()
+	s.warnings = append(s.warnings, msg)
+	diag := s.diag
+	s.mu.Unlock()
+	if diag != nil {
+		diag.addWarning(msg)
+	}
+}
+
+// AddWarningf formats and records a warning in the summary.
+func (s *Summary) AddWarningf(format string, args ...any) {
+	s.AddWarning(fmt.Sprintf(format, args...))
+}
+
+// AddError records a non-fatal or partial error in the summary and diagnostic collector.
 func (s *Summary) AddError(err error) {
 	if err == nil {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.errors = append(s.errors, err.Error())
+	diag := s.diag
+	s.mu.Unlock()
+	if diag != nil {
+		diag.addError(err.Error())
+	}
 }
 
 // SummarySnapshot is a point-in-time immutable view of a Summary.
@@ -264,6 +396,7 @@ type SummarySnapshot struct {
 	Counters map[string]int64 `json:"counters,omitempty"`
 	Fields   map[string]any   `json:"fields,omitempty"`
 	Lines    []string         `json:"lines,omitempty"`
+	Warnings []string         `json:"warnings,omitempty"`
 	Errors   []string         `json:"errors,omitempty"`
 }
 
@@ -273,13 +406,9 @@ func (s *Summary) Snapshot() SummarySnapshot {
 	defer s.mu.Unlock()
 
 	counters := make(map[string]int64, len(s.counters))
-	for k, v := range s.counters {
-		counters[k] = v
-	}
+	maps.Copy(counters, s.counters)
 	fields := make(map[string]any, len(s.fields))
-	for k, v := range s.fields {
-		fields[k] = v
-	}
+	maps.Copy(fields, s.fields)
 	return SummarySnapshot{
 		Title:    s.title,
 		Status:   s.status,
@@ -289,6 +418,7 @@ func (s *Summary) Snapshot() SummarySnapshot {
 		Counters: counters,
 		Fields:   fields,
 		Lines:    append([]string(nil), s.lines...),
+		Warnings: append([]string(nil), s.warnings...),
 		Errors:   append([]string(nil), s.errors...),
 	}
 }
@@ -318,6 +448,9 @@ func (s *Summary) RenderText() string {
 	for _, line := range snap.Lines {
 		fmt.Fprintln(&buf, line)
 	}
+	for _, warnLine := range snap.Warnings {
+		fmt.Fprintf(&buf, "warning: %s\n", warnLine)
+	}
 	for _, errLine := range snap.Errors {
 		fmt.Fprintf(&buf, "item_error: %s\n", errLine)
 	}
@@ -331,6 +464,28 @@ func (s *Summary) RenderJSON() (string, error) {
 		return "", err
 	}
 	return string(b) + "\n", nil
+}
+
+func defaultShouldEmail(snap SummarySnapshot) bool {
+	if snap.Error != "" || len(snap.Lines) > 0 || len(snap.Errors) > 0 || len(snap.Warnings) > 0 {
+		return true
+	}
+	for _, v := range snap.Counters {
+		if v != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Summary) shouldSendEmail(snap SummarySnapshot) bool {
+	s.mu.Lock()
+	fn := s.shouldEmail
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(snap)
+	}
+	return defaultShouldEmail(snap)
 }
 
 func (s *Summary) flush() error {
@@ -352,41 +507,61 @@ func (s *Summary) flush() error {
 		if err != nil {
 			return err
 		}
-	case "", "text":
+	default: // "text" (validated by flag rules)
 		rendered = s.RenderText()
-	default:
-		return fmt.Errorf("unknown summary format %q (expected text, json, or none)", format)
 	}
 
-	dest := strings.ToLower(strings.TrimSpace(s.cfg.GetString("summary-to")))
-	switch dest {
-	case "", "stdout", "email", "both":
-	default:
-		return fmt.Errorf("unknown summary destination %q (expected stdout, email, or both)", dest)
-	}
-	if dest == "" {
-		dest = "stdout"
+	if _, err := fmt.Fprint(s.app.stdout, rendered); err != nil {
+		return err
 	}
 
-	if dest == "stdout" || dest == "both" {
-		if _, err := fmt.Fprint(s.app.stdout, rendered); err != nil {
+	if s.app.noDefaultFlags {
+		return nil
+	}
+	recipients := s.cfg.GetStrings("summary-email-to")
+	if len(recipients) == 0 || s.app.mailer == nil {
+		return nil
+	}
+
+	snap := s.Snapshot()
+	if !s.cfg.GetBool("always-email-summary") && !s.shouldSendEmail(snap) {
+		return nil
+	}
+
+	title := snap.Title
+	if title == "" {
+		title = s.app.name
+	}
+	subject := fmt.Sprintf("[%s] %s (%s)", snap.Status, title, snap.Duration)
+	return s.app.mailer.SendSummary(subject, rendered, strings.Join(recipients, ", "))
+}
+
+func flushDiagEmails(app *App, cfg *appconf.Config, diag *diagCollector) error {
+	if app.noDefaultFlags || app.mailer == nil || diag == nil {
+		return nil
+	}
+	warnings, errs := diag.snapshot()
+
+	if errTo := cfg.GetStrings("error-email-to"); len(errTo) > 0 && len(errs) > 0 {
+		subject := fmt.Sprintf("[error] %s (%d error(s))", app.name, len(errs))
+		if err := app.mailer.SendSummary(subject, formatDiagBody("Errors", errs), strings.Join(errTo, ", ")); err != nil {
 			return err
 		}
 	}
-
-	if dest == "email" || dest == "both" {
-		if s.app.mailer == nil {
-			return fmt.Errorf("summary destination %q requested, but no SummaryMailer configured", dest)
-		}
-		snap := s.Snapshot()
-		title := snap.Title
-		if title == "" {
-			title = s.app.name
-		}
-		subject := fmt.Sprintf("[%s] %s (%s)", snap.Status, title, snap.Duration)
-		if err := s.app.mailer.SendSummary(subject, rendered, s.cfg.GetString("summary-email")); err != nil {
+	if warnTo := cfg.GetStrings("warn-email-to"); len(warnTo) > 0 && len(warnings) > 0 {
+		subject := fmt.Sprintf("[warn] %s (%d warning(s))", app.name, len(warnings))
+		if err := app.mailer.SendSummary(subject, formatDiagBody("Warnings", warnings), strings.Join(warnTo, ", ")); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func formatDiagBody(heading string, items []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s (%d):\n", heading, len(items))
+	for i, item := range items {
+		fmt.Fprintf(&b, "%d. %s\n", i+1, item)
+	}
+	return b.String()
 }
