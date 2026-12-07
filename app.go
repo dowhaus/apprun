@@ -133,6 +133,11 @@ func WithSummaryMailer(m SummaryMailer) Option {
 	return func(a *App) { a.mailer = m }
 }
 
+// WithSyslogOpener overrides the syslog writer factory used by --log-output syslog.
+func WithSyslogOpener(fn func(tag string) (io.WriteCloser, error)) Option {
+	return func(a *App) { a.syslogOpener = fn }
+}
+
 func withGlobalTyped(name, short string, kind FlagKind, def any, usage string, opts []FlagOption) Option {
 	return func(a *App) {
 		a.extraGlobals = append(a.extraGlobals, flagDef{
@@ -215,6 +220,7 @@ type App struct {
 	shutdownTimeout time.Duration
 	signals         []os.Signal
 	mailer          SummaryMailer
+	syslogOpener    func(string) (io.WriteCloser, error)
 	extraGlobals    []flagDef
 	subcommands     []subcommand
 	rootFn          CommandFunc
@@ -403,7 +409,14 @@ func (a *App) run(parentCtx context.Context, rawArgs []string) (retErr error) {
 	if err := root.registerGlobalFlags(); err != nil {
 		return err
 	}
-	state.logger = buildLogger(a.stderr, cfg, diag)
+	logger, logCloser, err := a.buildLogger(cfg, diag)
+	if err != nil {
+		return err
+	}
+	if logCloser != nil {
+		defer func() { _ = logCloser.Close() }()
+	}
+	state.logger = logger
 	prevLogger := slog.Default()
 	slog.SetDefault(state.logger)
 
@@ -609,7 +622,39 @@ func (a *App) resolveCommand(root *Cmd, rootFn CommandFunc) (*Cmd, func() error,
 	return cur, curClosure, nil
 }
 
-func buildLogger(stderr io.Writer, cfg *appconf.Config, diag *diagCollector) *slog.Logger {
+func (a *App) buildLogWriter(cfg *appconf.Config) (io.Writer, io.Closer, error) {
+	dest := strings.TrimSpace(cfg.GetString("log-output"))
+	switch strings.ToLower(dest) {
+	case "", "stderr":
+		return a.stderr, nil, nil
+	case "stdout":
+		return a.stdout, nil, nil
+	case "syslog":
+		opener := a.syslogOpener
+		if opener == nil {
+			opener = openSyslog
+		}
+		w, err := opener(a.name)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open syslog: %w", err)
+		}
+		return w, w, nil
+	default:
+		path := strings.TrimPrefix(dest, "file:")
+		//nolint:gosec // log-output path is explicitly configured by the operator
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open log file %s: %w", path, err)
+		}
+		return f, f, nil
+	}
+}
+
+func (a *App) buildLogger(cfg *appconf.Config, diag *diagCollector) (*slog.Logger, io.Closer, error) {
+	w, closer, err := a.buildLogWriter(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
 	level := slog.LevelInfo
 	switch strings.ToLower(cfg.GetString("log-level")) {
 	case "debug":
@@ -629,11 +674,11 @@ func buildLogger(stderr io.Writer, cfg *appconf.Config, diag *diagCollector) *sl
 	opts := &slog.HandlerOptions{Level: level}
 	var base slog.Handler
 	if strings.EqualFold(cfg.GetString("log-format"), "json") {
-		base = slog.NewJSONHandler(stderr, opts)
+		base = slog.NewJSONHandler(w, opts)
 	} else {
-		base = slog.NewTextHandler(stderr, opts)
+		base = slog.NewTextHandler(w, opts)
 	}
-	return slog.New(&capturingHandler{base: base, diag: diag})
+	return slog.New(&capturingHandler{base: base, diag: diag}), closer, nil
 }
 
 // FindConfig returns the first regular file matching filename across dirs, or
