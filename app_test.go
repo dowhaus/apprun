@@ -1690,3 +1690,26 @@ func TestSummaryZeroSuppressionAndWarnErrorEmails(t *testing.T) {
 		t.Fatalf("expected warn-email delivery failure, got %v", got)
 	}
 }
+
+func TestFindConfig(t *testing.T) {
+	emptyDir := t.TempDir()
+	if got := apprun.FindConfig("apprun-test", "smtp_config.json", emptyDir); got != "" {
+		t.Fatalf("expected empty path, got %q", got)
+	}
+	if got := apprun.FindConfig("apprun-test", "smtp_config.json"); got != "" {
+		t.Logf("found existing config on host: %q", got)
+	}
+
+	cfgDir := t.TempDir()
+	// Directory with the same name as filename should be skipped.
+	if err := os.Mkdir(filepath.Join(emptyDir, "smtp_config.json"), 0750); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(cfgDir, "smtp_config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := apprun.FindConfig("apprun-test", "smtp_config.json", emptyDir, cfgDir); got != cfgPath {
+		t.Fatalf("expected %q, got %q", cfgPath, got)
+	}
+}
