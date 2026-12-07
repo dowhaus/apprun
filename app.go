@@ -635,3 +635,25 @@ func buildLogger(stderr io.Writer, cfg *appconf.Config, diag *diagCollector) *sl
 	}
 	return slog.New(&capturingHandler{base: base, diag: diag})
 }
+
+// FindConfig returns the first regular file matching filename across dirs, or
+// across ., /opt/<appName>, /srv/<appName>, /etc/<appName>, and
+// /etc/<appName>/secrets when dirs is empty.
+func FindConfig(appName, filename string, dirs ...string) string {
+	if len(dirs) == 0 {
+		dirs = []string{
+			".",
+			filepath.Join("/opt", appName),
+			filepath.Join("/srv", appName),
+			filepath.Join("/etc", appName),
+			filepath.Join("/etc", appName, "secrets"),
+		}
+	}
+	for _, dir := range dirs {
+		p := filepath.Join(dir, filename)
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
