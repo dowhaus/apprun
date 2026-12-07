@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/dowhaus/apprun/compare/v0.2.0...v0.3.0) (2026-12-07)
+
+
+### Features
+
+* add FindConfig helper to locate app config files ([#7](https://github.com/dowhaus/apprun/issues/7)) ([200b4a1](https://github.com/dowhaus/apprun/commit/200b4a1214cb11cd176b1ff6e62dd2ce7da715aa))
+
 ## [0.2.0](https://github.com/dowhaus/apprun/compare/v0.1.1...v0.2.0) (2026-12-05)
 
 
