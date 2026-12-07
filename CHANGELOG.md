@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/dowhaus/apprun/compare/v0.3.0...v0.4.0) (2026-12-07)
+
+
+### Features
+
+* add --log-output flag supporting stderr, stdout, syslog, and files ([#9](https://github.com/dowhaus/apprun/issues/9)) ([15c539f](https://github.com/dowhaus/apprun/commit/15c539fe9f8dd5d70e1ac4d78f69f10099a12cac))
+
 ## [0.3.0](https://github.com/dowhaus/apprun/compare/v0.2.0...v0.3.0) (2026-12-07)
 
 
