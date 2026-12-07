@@ -357,6 +357,10 @@ func (c *Cmd) registerGlobalFlags() error {
 				Usage: "log format (text, json)", Global: true,
 				Rules: buildFlagRules([]FlagOption{OneOf("text", "json")}),
 			},
+			flagDef{
+				Name: "log-output", Kind: FlagString, Default: "stderr",
+				Usage: "log output destination (stderr, stdout, syslog, or file path)", Global: true,
+			},
 			flagDef{Name: "verbose", Short: "v", Kind: FlagBool, Default: false, Usage: "enable debug logging", Global: true},
 			flagDef{Name: "quiet", Short: "q", Kind: FlagBool, Default: false, Usage: "suppress non-error logs", Global: true},
 			flagDef{

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -1712,4 +1713,80 @@ func TestFindConfig(t *testing.T) {
 	if got := apprun.FindConfig("apprun-test", "smtp_config.json", emptyDir, cfgDir); got != cfgPath {
 		t.Fatalf("expected %q, got %q", cfgPath, got)
 	}
+}
+
+type bufWriteCloser struct {
+	bytes.Buffer
+	closed bool
+}
+
+func (b *bufWriteCloser) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestLogOutputDestinations(t *testing.T) {
+	// stdout destination
+	var stdout, stderr bytes.Buffer
+	appOut := apprun.NewScript(func(*apprun.Cmd) func() error {
+		return func() error {
+			slog.Info("hello-stdout")
+			return nil
+		}
+	}, "logtest", "", apprun.WithIO(strings.NewReader(""), &stdout, &stderr), apprun.WithSignals())
+	if err := appOut.RunArgs(context.Background(), []string{"--log-output", "stdout"}); err != nil {
+		t.Fatalf("stdout log-output: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "hello-stdout") || stderr.Len() != 0 {
+		t.Fatalf("unexpected stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	// syslog destination with custom opener + error propagation
+	sysBuf := &bufWriteCloser{}
+	var gotTag string
+	appSys := apprun.NewScript(func(*apprun.Cmd) func() error {
+		return func() error {
+			slog.Info("hello-syslog")
+			return nil
+		}
+	}, "mytag", "", apprun.WithSyslogOpener(func(tag string) (io.WriteCloser, error) {
+		gotTag = tag
+		return sysBuf, nil
+	}), apprun.WithSignals())
+	if err := appSys.RunArgs(context.Background(), []string{"--log-output", "syslog"}); err != nil {
+		t.Fatalf("syslog log-output: %v", err)
+	}
+	if gotTag != "mytag" || !sysBuf.closed || !strings.Contains(sysBuf.String(), "hello-syslog") {
+		t.Fatalf("unexpected syslog state: tag=%q closed=%v body=%q", gotTag, sysBuf.closed, sysBuf.String())
+	}
+
+	appSysErr := apprun.NewScript(func(*apprun.Cmd) func() error { return func() error { return nil } }, "mytag", "",
+		apprun.WithSyslogOpener(func(string) (io.WriteCloser, error) { return nil, errors.New("no syslog") }),
+		apprun.WithSignals())
+	if err := appSysErr.RunArgs(context.Background(), []string{"--log-output", "syslog"}); err == nil {
+		t.Fatal("expected syslog open error")
+	}
+
+	// file destination + open error
+	logFile := filepath.Join(t.TempDir(), "app.log")
+	appFile := apprun.NewScript(func(*apprun.Cmd) func() error {
+		return func() error {
+			slog.Info("hello-file")
+			return nil
+		}
+	}, "filetag", "", apprun.WithSignals())
+	if err := appFile.RunArgs(context.Background(), []string{"--log-output", "file:" + logFile}); err != nil {
+		t.Fatalf("file log-output: %v", err)
+	}
+	raw, err := os.ReadFile(logFile)
+	if err != nil || !strings.Contains(string(raw), "hello-file") {
+		t.Fatalf("unexpected log file: raw=%q err=%v", raw, err)
+	}
+	if err := appFile.RunArgs(context.Background(), []string{"--log-output", "/dev/null/bad.log"}); err == nil {
+		t.Fatal("expected log file open error")
+	}
+
+	// Default openSyslog path (best-effort call; succeeds on macOS/Linux with syslogd or returns error).
+	appRealSys := apprun.NewScript(func(*apprun.Cmd) func() error { return func() error { return nil } }, "mytag", "", apprun.WithSignals())
+	_ = appRealSys.RunArgs(context.Background(), []string{"--log-output", "syslog"})
 }
