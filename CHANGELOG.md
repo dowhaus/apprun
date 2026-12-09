@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/dowhaus/apprun/compare/v0.4.2...v0.5.0) (2026-12-09)
+
+
+### Features
+
+* **summary:** include hostname in summary and diagnostic emails ([#16](https://github.com/dowhaus/apprun/issues/16)) ([b61ea86](https://github.com/dowhaus/apprun/commit/b61ea8625c762f39cd7fcc5bdce8ea3f03fae999))
+
 ## [0.4.2](https://github.com/dowhaus/apprun/compare/v0.4.1...v0.4.2) (2026-12-09)
 
 
