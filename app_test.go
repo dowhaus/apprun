@@ -1545,6 +1545,29 @@ func TestSummaryZeroSuppressionAndWarnErrorEmails(t *testing.T) {
 	if len(mailer.emails) != 1 || !strings.Contains(mailer.emails[0].body, "synced records") {
 		t.Fatalf("expected summary email when line added, got %+v", mailer.emails)
 	}
+	if host, err := os.Hostname(); err == nil && host != "" {
+		if !strings.Contains(mailer.emails[0].subject, "cron-line@"+host) || !strings.Contains(mailer.emails[0].body, "host: "+host+"\n") {
+			t.Fatalf("expected host %q in email subject and body, got %+v", host, mailer.emails[0])
+		}
+	}
+
+	// Empty hostname omits @host and host: prefix cleanly.
+	noHostMailer := &mockMailer{}
+	noHostApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		sum := c.AddSummary("cron-nohost")
+		return func() error {
+			sum.AddLine("synced")
+			return nil
+		}
+	}, "cronnh", "", apprun.WithIO(strings.NewReader(""), &stdout, &stderr), apprun.WithSummaryMailer(noHostMailer), apprun.WithHostname(func() (string, error) {
+		return "", errors.New("unavailable")
+	}), apprun.WithSignals())
+	if err := noHostApp.RunArgs(context.Background(), []string{"--summary-email-to", "ops@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(noHostMailer.emails) != 1 || strings.Contains(noHostMailer.emails[0].subject, "@") || strings.Contains(noHostMailer.emails[0].body, "host: ") {
+		t.Fatalf("expected no host tag when hostname empty, got %+v", noHostMailer.emails)
+	}
 
 	// Custom SetShouldEmail allows non-work counters (like fetched=5, updated=0) to suppress email.
 	stdout.Reset()
