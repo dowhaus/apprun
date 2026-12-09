@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/dowhaus/apprun/compare/v0.5.0...v0.6.0) (2026-12-09)
+
+
+### Features
+
+* **summary:** include release version in text summary header ([#18](https://github.com/dowhaus/apprun/issues/18)) ([111ad91](https://github.com/dowhaus/apprun/commit/111ad916e67b4c933931589dfbef0ecbe7214e24))
+
 ## [0.5.0](https://github.com/dowhaus/apprun/compare/v0.4.2...v0.5.0) (2026-12-09)
 
 
