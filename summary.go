@@ -432,6 +432,9 @@ func (s *Summary) RenderText() string {
 	if title == "" {
 		title = s.app.name
 	}
+	if s.app.version != "" && s.app.version != "dev" {
+		title = title + " " + s.app.version
+	}
 	fmt.Fprintf(&buf, "=== %s [%s] (%s) ===\n", title, snap.Status, snap.Duration)
 	if snap.Error != "" {
 		fmt.Fprintf(&buf, "error: %s\n", snap.Error)

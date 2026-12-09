@@ -1569,6 +1569,19 @@ func TestSummaryZeroSuppressionAndWarnErrorEmails(t *testing.T) {
 		t.Fatalf("expected no host tag when hostname empty, got %+v", noHostMailer.emails)
 	}
 
+	// Released version appears in summary header.
+	stdout.Reset()
+	verApp := apprun.NewScript(func(c *apprun.Cmd) func() error {
+		c.AddSummary("gofig")
+		return func() error { return nil }
+	}, "gofig", "", apprun.WithVersion("v0.10.3"), apprun.WithIO(strings.NewReader(""), &stdout, &stderr), apprun.WithSignals())
+	if err := verApp.RunArgs(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), "=== gofig v0.10.3 [ok]") {
+		t.Fatalf("expected version in summary header, got %q", stdout.String())
+	}
+
 	// Custom SetShouldEmail allows non-work counters (like fetched=5, updated=0) to suppress email.
 	stdout.Reset()
 	mailer.emails = nil
