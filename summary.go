@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net"
 	"net/smtp"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -532,8 +533,20 @@ func (s *Summary) flush() error {
 	if title == "" {
 		title = s.app.name
 	}
-	subject := fmt.Sprintf("[%s] %s (%s)", snap.Status, title, snap.Duration)
-	return s.app.mailer.SendSummary(subject, rendered, strings.Join(recipients, ", "))
+	host := s.app.hostName()
+	label := formatEmailLabel(title, host)
+	subject := fmt.Sprintf("[%s] %s (%s)", snap.Status, label, snap.Duration)
+	body := formatHostPrefix(host) + rendered
+	return s.app.mailer.SendSummary(subject, body, strings.Join(recipients, ", "))
+}
+
+func (a *App) hostName() string {
+	fn := a.hostname
+	if fn == nil {
+		fn = os.Hostname
+	}
+	host, _ := fn()
+	return strings.TrimSpace(host)
 }
 
 func flushDiagEmails(app *App, cfg *appconf.Config, diag *diagCollector) error {
@@ -541,20 +554,37 @@ func flushDiagEmails(app *App, cfg *appconf.Config, diag *diagCollector) error {
 		return nil
 	}
 	warnings, errs := diag.snapshot()
+	host := app.hostName()
+	label := formatEmailLabel(app.name, host)
+	prefix := formatHostPrefix(host)
 
 	if errTo := cfg.GetStrings("error-email-to"); len(errTo) > 0 && len(errs) > 0 {
-		subject := fmt.Sprintf("[error] %s (%d error(s))", app.name, len(errs))
-		if err := app.mailer.SendSummary(subject, formatDiagBody("Errors", errs), strings.Join(errTo, ", ")); err != nil {
+		subject := fmt.Sprintf("[error] %s (%d error(s))", label, len(errs))
+		if err := app.mailer.SendSummary(subject, prefix+formatDiagBody("Errors", errs), strings.Join(errTo, ", ")); err != nil {
 			return err
 		}
 	}
 	if warnTo := cfg.GetStrings("warn-email-to"); len(warnTo) > 0 && len(warnings) > 0 {
-		subject := fmt.Sprintf("[warn] %s (%d warning(s))", app.name, len(warnings))
-		if err := app.mailer.SendSummary(subject, formatDiagBody("Warnings", warnings), strings.Join(warnTo, ", ")); err != nil {
+		subject := fmt.Sprintf("[warn] %s (%d warning(s))", label, len(warnings))
+		if err := app.mailer.SendSummary(subject, prefix+formatDiagBody("Warnings", warnings), strings.Join(warnTo, ", ")); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func formatEmailLabel(title, host string) string {
+	if host == "" {
+		return title
+	}
+	return title + "@" + host
+}
+
+func formatHostPrefix(host string) string {
+	if host == "" {
+		return ""
+	}
+	return "host: " + host + "\n"
 }
 
 func formatDiagBody(heading string, items []string) string {

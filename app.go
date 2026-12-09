@@ -138,6 +138,11 @@ func WithSyslogOpener(fn func(tag string) (io.WriteCloser, error)) Option {
 	return func(a *App) { a.syslogOpener = fn }
 }
 
+// WithHostname overrides the hostname lookup used in summary email subjects and bodies.
+func WithHostname(fn func() (string, error)) Option {
+	return func(a *App) { a.hostname = fn }
+}
+
 func withGlobalTyped(name, short string, kind FlagKind, def any, usage string, opts []FlagOption) Option {
 	return func(a *App) {
 		a.extraGlobals = append(a.extraGlobals, flagDef{
@@ -221,6 +226,7 @@ type App struct {
 	signals         []os.Signal
 	mailer          SummaryMailer
 	syslogOpener    func(string) (io.WriteCloser, error)
+	hostname        func() (string, error)
 	extraGlobals    []flagDef
 	subcommands     []subcommand
 	rootFn          CommandFunc
