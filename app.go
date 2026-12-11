@@ -687,20 +687,33 @@ func (a *App) buildLogger(cfg *appconf.Config, diag *diagCollector) (*slog.Logge
 	return slog.New(&capturingHandler{base: base, diag: diag}), closer, nil
 }
 
-// FindConfig returns the first regular file matching filename across dirs, or
-// across ., /opt/<appName>, /srv/<appName>, /etc/<appName>, and
-// /etc/<appName>/secrets when dirs is empty.
+var executablePath = os.Executable
+
+// FindConfig returns the first regular file matching filename across the
+// running binary's directory, ., any caller-supplied extra dirs, /opt/<appName>,
+// /srv/<appName>, /etc/<appName>, and /etc/<appName>/secrets.
 func FindConfig(appName, filename string, dirs ...string) string {
-	if len(dirs) == 0 {
-		dirs = []string{
-			".",
-			filepath.Join("/opt", appName),
-			filepath.Join("/srv", appName),
-			filepath.Join("/etc", appName),
-			filepath.Join("/etc", appName, "secrets"),
+	candidates := make([]string, 0, len(dirs)+6)
+	addDir := func(d string) {
+		if d == "" || slices.Contains(candidates, d) {
+			return
 		}
+		candidates = append(candidates, d)
 	}
-	for _, dir := range dirs {
+	if exe, err := executablePath(); err == nil && exe != "" {
+		addDir(filepath.Dir(exe))
+	}
+	addDir(".")
+	for _, d := range dirs {
+		addDir(d)
+	}
+	if appName != "" {
+		addDir(filepath.Join("/opt", appName))
+		addDir(filepath.Join("/srv", appName))
+		addDir(filepath.Join("/etc", appName))
+		addDir(filepath.Join("/etc", appName, "secrets"))
+	}
+	for _, dir := range candidates {
 		p := filepath.Join(dir, filename)
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
 			return p
