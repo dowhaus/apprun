@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/dowhaus/apprun/compare/v0.7.0...v0.7.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **lint:** handle errors explicitly without blank assignments ([#22](https://github.com/dowhaus/apprun/issues/22)) ([750ef40](https://github.com/dowhaus/apprun/commit/750ef4020c38088d8c84a123067ec4a8f5b50028))
+
 ## [0.7.0](https://github.com/dowhaus/apprun/compare/v0.6.0...v0.7.0) (2026-12-11)
 
 
