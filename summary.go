@@ -87,6 +87,43 @@ func NewSMTPMailer(host, from string, to []string, opts ...SMTPOption) SummaryMa
 	return m
 }
 
+// NewSMTPMailerFromConfig constructs an SMTP SummaryMailer configured from
+// <APPNAME>_SMTP_* environment variables layered over smtp_config.json (located
+// via FindConfig). Returns nil when smtp_host or smtp_from is unset.
+func NewSMTPMailerFromConfig(appName string, dirs ...string) SummaryMailer {
+	return newSMTPMailerFromConfig(appName, nil, dirs...)
+}
+
+func newSMTPMailerFromConfig(appName string, envLookup func(string) (string, bool), dirs ...string) SummaryMailer {
+	opts := []appconf.Option{appconf.WithEnvPrefix(strings.ToUpper(appName))}
+	if envLookup != nil {
+		opts = append(opts, appconf.WithEnvLookup(envLookup))
+	}
+	cfg := appconf.New(opts...)
+	cfg.LoadEnv()
+	if path := FindConfig(appName, "smtp_config.json", dirs...); path != "" {
+		if err := cfg.LoadFile(path); err != nil {
+			slog.Warn("failed to load smtp config", "path", path, "error", err)
+		}
+	}
+	host := strings.TrimSpace(cfg.GetString("smtp_host"))
+	from := strings.TrimSpace(cfg.GetString("smtp_from"))
+	if host == "" || from == "" {
+		return nil
+	}
+	var smtpOpts []SMTPOption
+	if port := cfg.GetInt("smtp_port"); port > 0 {
+		smtpOpts = append(smtpOpts, WithSMTPPort(port))
+	}
+	if user := cfg.GetString("smtp_user"); user != "" {
+		smtpOpts = append(smtpOpts, WithSMTPAuth(user, cfg.GetString("smtp_password")))
+	}
+	if _, ok := cfg.Get("smtp_tls"); ok {
+		smtpOpts = append(smtpOpts, WithSMTPTLS(cfg.GetBool("smtp_tls")))
+	}
+	return NewSMTPMailer(host, from, cfg.GetStrings("smtp_to"), smtpOpts...)
+}
+
 var headerSanitizer = strings.NewReplacer("\r", "", "\n", "")
 
 // SendSummary formats an RFC 5322 message and sends it via SMTP.

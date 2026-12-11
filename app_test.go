@@ -1749,6 +1749,73 @@ func TestFindConfig(t *testing.T) {
 	if got := apprun.FindConfig("apprun-test", "smtp_config.json", emptyDir, cfgDir); got != cfgPath {
 		t.Fatalf("expected %q, got %q", cfgPath, got)
 	}
+
+	// Binary directory is searched first, before working dir and extra dirs.
+	binDir := t.TempDir()
+	binCfg := filepath.Join(binDir, "smtp_config.json")
+	if err := os.WriteFile(binCfg, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cwdDir := t.TempDir()
+	cwdCfg := filepath.Join(cwdDir, "smtp_config.json")
+	if err := os.WriteFile(cwdCfg, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(cwdDir)
+
+	restoreExe := apprun.SetExecutablePathForTest(func() (string, error) {
+		return filepath.Join(binDir, "apprun-test"), nil
+	})
+	if got := apprun.FindConfig("apprun-test", "smtp_config.json", emptyDir, cfgDir); got != binCfg {
+		restoreExe()
+		t.Fatalf("expected binary dir config %q first, got %q", binCfg, got)
+	}
+	// Duplicate / empty dirs work cleanly.
+	if got := apprun.FindConfig("", "smtp_config.json", "", binDir, binDir); got != binCfg {
+		restoreExe()
+		t.Fatalf("expected %q, got %q", binCfg, got)
+	}
+	restoreExe()
+
+	restoreErr := apprun.SetExecutablePathForTest(func() (string, error) {
+		return "", errors.New("no executable")
+	})
+	// When binary dir lookup fails, working directory "." wins before extra dirs.
+	if got := apprun.FindConfig("apprun-test", "smtp_config.json", emptyDir, cfgDir); got != "smtp_config.json" {
+		restoreErr()
+		t.Fatalf("expected working dir smtp_config.json, got %q", got)
+	}
+	restoreErr()
+}
+
+func TestNewSMTPMailerFromConfig(t *testing.T) {
+	emptyDir := t.TempDir()
+	if m := apprun.NewSMTPMailerFromConfig("apprun-test", emptyDir); m != nil {
+		t.Fatal("expected nil mailer when no config or env is set")
+	}
+
+	// Bad JSON logs a warning and returns nil when env is empty.
+	badDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badDir, "smtp_config.json"), []byte("{bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if m := apprun.NewSMTPMailerFromConfigWithEnvForTest("apprun-test", nil, badDir); m != nil {
+		t.Fatal("expected nil mailer on invalid JSON with empty env")
+	}
+
+	// Valid smtp_config.json plus env override builds non-nil mailer.
+	cfgDir := t.TempDir()
+	cfgJSON := `{"smtp_host":"smtp.example.com","smtp_port":587,"smtp_from":"bot@example.com","smtp_to":"ops@example.com","smtp_user":"u","smtp_password":"p","smtp_tls":true}`
+	if err := os.WriteFile(filepath.Join(cfgDir, "smtp_config.json"), []byte(cfgJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if m := apprun.NewSMTPMailerFromConfig("apprun-test", emptyDir, cfgDir); m == nil {
+		t.Fatal("expected non-nil mailer from smtp_config.json")
+	}
+	env := map[string]string{"MYAPP_SMTP_TO": "oncall@example.com"}
+	if m := apprun.NewSMTPMailerFromConfigWithEnvForTest("myapp", env, cfgDir); m == nil {
+		t.Fatal("expected non-nil mailer with env override")
+	}
 }
 
 type bufWriteCloser struct {
