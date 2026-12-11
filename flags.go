@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"reflect"
 	"slices"
 	"strconv"
@@ -686,7 +687,7 @@ func (c *Cmd) writeHelp(w io.Writer) error {
 	if c.parent == nil {
 		fmt.Fprintf(tw, "  %s\t%s\n", "version", "print version and exit")
 	}
-	_ = tw.Flush()
+	flushTabWriter(tw)
 
 	if len(c.flags) > 0 {
 		fmt.Fprintln(w, "\nFlags:")
@@ -726,7 +727,13 @@ func writeFlagSection(w io.Writer, defs []flagDef, cfg *appconf.Config) {
 		}
 		fmt.Fprintf(tw, "  %s\t%s%s%s\n", names, f.Usage, defStr, meta)
 	}
-	_ = tw.Flush()
+	flushTabWriter(tw)
+}
+
+func flushTabWriter(tw *tabwriter.Writer) {
+	if err := tw.Flush(); err != nil {
+		slog.Debug("flush usage output failed", "err", err)
+	}
 }
 
 func formatFlagMeta(f flagDef, cfg *appconf.Config, envPrefix string) string {
