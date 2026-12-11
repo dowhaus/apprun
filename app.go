@@ -420,7 +420,11 @@ func (a *App) run(parentCtx context.Context, rawArgs []string) (retErr error) {
 		return err
 	}
 	if logCloser != nil {
-		defer func() { _ = logCloser.Close() }()
+		defer func() {
+			if cerr := logCloser.Close(); cerr != nil {
+				state.logger.Debug("close log writer failed", "err", cerr)
+			}
+		}()
 	}
 	state.logger = logger
 	prevLogger := slog.Default()

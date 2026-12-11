@@ -1892,4 +1892,24 @@ func TestLogOutputDestinations(t *testing.T) {
 	// Default openSyslog path (best-effort call; succeeds on macOS/Linux with syslogd or returns error).
 	appRealSys := apprun.NewScript(func(*apprun.Cmd) func() error { return func() error { return nil } }, "mytag", "", apprun.WithSignals())
 	_ = appRealSys.RunArgs(context.Background(), []string{"--log-output", "syslog"})
+
+	// Cover log closer error and help tabwriter flush error.
+	badWC := failWriteCloser{}
+	appCloseErr := apprun.NewScript(func(*apprun.Cmd) func() error { return func() error { return nil } }, "mytag", "",
+		apprun.WithSyslogOpener(func(string) (io.WriteCloser, error) { return badWC, nil }),
+		apprun.WithSignals())
+	if err := appCloseErr.RunArgs(context.Background(), []string{"--log-output", "syslog"}); err != nil {
+		t.Fatalf("unexpected syslog close test error: %v", err)
+	}
+	appHelpErr := apprun.NewCLI(func(*apprun.Cmd) func() error { return nil }, "mycli", "desc",
+		apprun.WithIO(nil, badWC, badWC),
+		apprun.WithSignals())
+	if err := appHelpErr.RunArgs(context.Background(), []string{"help"}); err != nil {
+		t.Fatalf("unexpected help test error: %v", err)
+	}
 }
+
+type failWriteCloser struct{}
+
+func (failWriteCloser) Write([]byte) (int, error) { return 0, errors.New("write err") }
+func (failWriteCloser) Close() error              { return errors.New("close err") }

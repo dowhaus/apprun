@@ -171,8 +171,7 @@ func (m *smtpMailer) SendSummary(subject, body, toOverride string) error {
 		}
 		client, err := smtp.NewClient(conn, m.host)
 		if err != nil {
-			_ = conn.Close()
-			return err
+			return errors.Join(err, conn.Close())
 		}
 		defer client.Close()
 		if auth != nil {
@@ -193,8 +192,7 @@ func (m *smtpMailer) SendSummary(subject, body, toOverride string) error {
 			return err
 		}
 		if _, err := wc.Write(msg.Bytes()); err != nil {
-			_ = wc.Close()
-			return err
+			return errors.Join(err, wc.Close())
 		}
 		if err := wc.Close(); err != nil {
 			return err
@@ -585,7 +583,11 @@ func (a *App) hostName() string {
 	if fn == nil {
 		fn = os.Hostname
 	}
-	host, _ := fn()
+	host, err := fn()
+	if err != nil {
+		slog.Debug("hostname lookup failed", "err", err)
+		return ""
+	}
 	return strings.TrimSpace(host)
 }
 
