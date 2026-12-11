@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/dowhaus/apprun/compare/v0.6.0...v0.7.0) (2026-12-11)
+
+
+### Features
+
+* **config,summary:** search binary dir in FindConfig and add NewSMTPMailerFromConfig ([#20](https://github.com/dowhaus/apprun/issues/20)) ([4f92485](https://github.com/dowhaus/apprun/commit/4f92485080e6c310ec3c9c1553e978789fff7f6d))
+
 ## [0.6.0](https://github.com/dowhaus/apprun/compare/v0.5.0...v0.6.0) (2026-12-09)
 
 
