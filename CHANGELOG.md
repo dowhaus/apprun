@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.2](https://github.com/dowhaus/apprun/compare/v0.7.1...v0.7.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** update module github.com/dowhaus/appconf to v0.1.2 ([#24](https://github.com/dowhaus/apprun/issues/24)) ([7d4589d](https://github.com/dowhaus/apprun/commit/7d4589d2be4ca7a6b66c526af2d25c8b956a8a4c))
+
 ## [0.7.1](https://github.com/dowhaus/apprun/compare/v0.7.0...v0.7.1) (2026-12-11)
 
 
